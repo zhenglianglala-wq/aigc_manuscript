@@ -1,0 +1,37 @@
+/* Real browser + isolated real SQLite; synthetic image and offline model. */
+const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
+const mod=process.env.PLAYWRIGHT_MODULE||'/Users/zhengliang/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright';
+const {chromium,request}=require(mod),{expect}=require(path.join(mod,'test.js'));
+const base=process.env.STUDIO_URL||'http://127.0.0.1:5197',apiBase=process.env.STUDIO_API_URL||'http://127.0.0.1:8137';
+const artifacts=path.resolve('tests/artifacts/storage-e2e');fs.mkdirSync(artifacts,{recursive:true});
+(async()=>{const browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_EXECUTABLE||chromium.executablePath()}),api=await request.newContext({baseURL:apiBase});
+const referenceName=`浏览器图像验收${Date.now()}`;
+const page=await browser.newPage({viewport:{width:1440,height:1000},acceptDownloads:true});const errors=[];page.on('pageerror',e=>errors.push(String(e)));const steps=[];
+try{
+ const fixture=await page.evaluate(()=>{const c=document.createElement('canvas');c.width=800;c.height=500;const x=c.getContext('2d');x.fillStyle='#203c58';x.fillRect(0,0,800,500);x.fillStyle='#b4783c';x.fillRect(100,100,250,350);x.fillStyle='#dcd2b4';x.beginPath();x.arc(535,200,115,0,Math.PI*2);x.fill();return c.toDataURL('image/jpeg').split(',')[1]});fs.writeFileSync(path.join(artifacts,'style-sample.jpg'),Buffer.from(fixture,'base64'));
+ assert.equal((await (await api.get('/api/settings/model')).json()).mode,'fixture');
+ await page.goto(base);await page.getByRole('button',{name:'＋ 创建项目',exact:true}).click();
+ await page.getByLabel('简短介绍',{exact:false}).fill('合成验收：雨夜路口的蓝色邮差');await page.getByLabel('目标时长（秒）',{exact:true}).fill('5');
+ await page.getByRole('button',{name:'创建项目',exact:true}).click();await expect(page.locator('.toolbar-title strong')).toContainText('合成验收');
+ const pid=new URL(page.url()).searchParams.get('project');assert.ok(pid);steps.push('UI project creation');
+ await page.getByRole('button',{name:'参考与反馈',exact:true}).click();const refs=page.getByRole('region',{name:'图片与视频参考素材'});
+ await refs.getByLabel('素材名称',{exact:true}).fill(referenceName);await refs.getByLabel('图片或视频',{exact:true}).setInputFiles(path.join(artifacts,'style-sample.jpg'));
+ await refs.getByRole('button',{name:'处理并上传',exact:true}).click();await expect(refs.getByText('素材已保存，可分析或手动填写。',{exact:true})).toBeVisible();
+ await refs.getByRole('button',{name:'分析素材',exact:true}).click();await expect(refs.getByText('离线分析只提供技术属性示例，未识别画面内容。请逐项核查后确认。',{exact:true})).toBeVisible();
+ await refs.getByRole('textbox',{name:'风格',exact:true}).fill('低饱和蓝灰色，手工核查的电影画风');await refs.getByRole('textbox',{name:'构图',exact:true}).fill('人物位于左侧三分线，右侧留白');
+ await refs.getByRole('checkbox',{name:'我已核查这些描述，确认可作为参考'}).check();await refs.getByRole('button',{name:'保存描述与确认状态',exact:true}).click();await expect(refs.getByText('素材描述已保存。',{exact:true})).toBeVisible();
+ await refs.getByRole('checkbox',{name:referenceName,exact:true}).check();await refs.getByRole('button',{name:'保存项目参考',exact:true}).click();await expect(refs.getByText('已保存本项目选用的参考维度。',{exact:true})).toBeVisible();
+ const saved=await (await api.get(`/api/projects/${pid}/style-references`)).json();assert.equal(saved.reference_ids.length,1);steps.push('UI image upload, analysis, confirmation and selection');
+ await page.screenshot({path:path.join(artifacts,'reference-selected.png'),fullPage:true});
+ await page.reload();await page.getByRole('button',{name:'参考与反馈',exact:true}).click();await expect(page.getByRole('checkbox',{name:referenceName,exact:true})).toBeChecked();steps.push('Refresh rereads selection');
+ await page.getByRole('button',{name:'故事',exact:true}).click();await page.getByRole('button',{name:'故事扩写',exact:true}).click();await expect(page.getByRole('button',{name:'应用候选',exact:true})).toBeVisible();
+ const runs=await (await api.get(`/api/projects/${pid}/runs`)).json(),expand=runs.find(r=>r.kind==='expand');const ctx=await (await api.get(`/api/runs/${expand.id}/context`)).json();assert.equal(ctx.style_references_snapshot[0].features.style,'低饱和蓝灰色，手工核查的电影画风');steps.push('Selected style reaches generation context');
+ await page.locator('.inspector .segmented').getByRole('button',{name:'对话',exact:true}).click();await page.getByLabel('你的想法',{exact:true}).fill('原始蓝色外套');await page.getByRole('button',{name:'发送',exact:true}).click();await expect(page.getByLabel('你的想法',{exact:true})).toBeEnabled();
+ const user=page.locator('.chat-messages .message.user').first();await user.getByText('消息操作',{exact:true}).click();await user.getByRole('button',{name:'编辑原文',exact:true}).click();await user.getByLabel('编辑消息原文',{exact:true}).fill('更新绿色外套');await user.getByRole('button',{name:'保存消息',exact:true}).click();await expect(user.getByText('更新绿色外套',{exact:true})).toBeVisible();
+ const conversations=await (await api.get(`/api/projects/${pid}/conversations`)).json();const messages=await (await api.get(`/api/conversations/${conversations[0].id}/messages`)).json();assert.equal(messages.find(m=>m.role==='user').version,2);const summary=await (await api.get(`/api/conversations/${conversations[0].id}/summary`)).json();assert.ok(summary.version>=2);steps.push('UI original edit persists and summary advances');
+ await page.screenshot({path:path.join(artifacts,'message-edited.png'),fullPage:true});
+ await page.getByRole('button',{name:'⚙ 设置',exact:true}).click();const storage=page.getByRole('region',{name:'存储管理'});await expect(storage.getByText('持久数据',{exact:false})).toBeVisible();await storage.getByRole('button',{name:'清理并回收空间',exact:true}).click();await expect(storage.getByText('已清理过期快照和备份。执行中任务结束后可再次回收空间。',{exact:true})).toBeVisible();
+ const promise=page.waitForEvent('download');await page.getByRole('button',{name:'创建并下载备份',exact:true}).click();const download=await promise;await download.saveAs(path.join(artifacts,'ui-backup.zip'));assert.ok(fs.statSync(path.join(artifacts,'ui-backup.zip')).size>0);steps.push('UI maintenance and actual backup download');
+ await page.screenshot({path:path.join(artifacts,'storage-managed.png'),fullPage:true});assert.deepEqual(errors,[]);
+ fs.writeFileSync(path.join(artifacts,'report.json'),JSON.stringify({steps,errors,model:'fixture',service:'real',data:'synthetic',status:'passed'},null,2));console.log(JSON.stringify({status:'passed',steps}));
+}catch(e){await page.screenshot({path:path.join(artifacts,'failed.png'),fullPage:true});fs.writeFileSync(path.join(artifacts,'report.json'),JSON.stringify({steps,errors,status:'failed',error:String(e)},null,2));throw e}finally{await api.dispose();await browser.close()}})().catch(e=>{console.error(e);process.exit(1)});

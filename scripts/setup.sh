@@ -19,4 +19,6 @@ else
   exit 1
 fi
 if [[ ! -f .env ]]; then cp .env.example .env; fi
-echo 'Setup complete. Start: .venv/bin/python scripts/dev.py'
+echo 'Dependencies ready. Configure PostgreSQL: .venv/bin/python scripts/configure_postgres.py --start'
+echo 'For an existing SQLite workspace, migrate it before starting the app (see README).'
+echo 'Then start: .venv/bin/python scripts/dev.py'

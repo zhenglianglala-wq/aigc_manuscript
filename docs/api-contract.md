@@ -52,3 +52,9 @@ POST `/api/projects/{id}/runs` 新增 kind：`memory_extract`（body 可带 `sco
 
 GET `/api/memories/evolutions?project_id=ID`：提案列表，可见性与 memories 一致；形状 `{id,scope,project_id,memory_id,superseded_by,reason,source:"rule"|"model",status:"pending"|"applied"|"dismissed",created_at,decided_at}`。
 POST `/api/memories/evolutions/{id}/apply`：旧记忆转 inactive 并写 `supersededBy`（版本+1），依赖上下文失效；提案已处理返回 409 `EVOLUTION_DECIDED`，相关记忆状态变化返回 409 `EVOLUTION_STALE`。POST `.../dismiss` 忽略提案，不影响记忆。替代链在注入时以 `previous` 呈现（“此前：……；已按你的确认调整”）。设计与边界见 docs/memory-design.md。
+
+## 存储与参考素材接口（schema2）
+
+消息编辑 `PATCH /api/messages/{id}` 使用 `{base_version,content}`，冲突409；`GET /api/conversations/{id}/summary`返回增量摘要版本/来源。`GET /api/storage`和`POST /api/storage/maintenance?reclaim=true`负责统计与维护。参考素材CRUD、标准分析run及项目选用完整契约见 [存储和参考素材设计](storage-and-references.md)。SQLite持久化仅保留正文版本引用，读取API仍重建原有正文结构；schema1备份可迁移。
+
+Memory新增priority/pinned/required/conflict_key/overrides_memory_ids；确认请求新增confirm_negative_override，服务端冻结目标版本与授权状态。409 MEMORY_BUDGET_EXCEEDED/MEMORY_CONFLICT/RETRIEVAL_STALE不会创建新任务或丢弃输入。GET /api/memories/semantic/status与POST /api/memories/semantic/reindex用于本地索引状态与重建；context包含memory_resolution、semantic分数和overridden_memory_ids。生产数据库与备份见[PostgreSQL运行手册](postgresql-operations.md)。

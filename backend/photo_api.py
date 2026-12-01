@@ -10,6 +10,8 @@ from tools.photo_model import require_approval,model_binding,validate_base_url,v
 from tools.photo_submission import project_image_prompt,VERSION as SUBMISSION_VERSION
 from tools.prompt_quality import photo_quality
 from workflows.photo import execute_photo,compile_photo_prompt,check_photo_prompt
+from backend.storage import admit_run,fingerprint
+from backend.style_selection import build_style_snapshot
 
 def register_photo_routes(app,store,tasks,text_settings):
     def photo(id):return store.get('photo_project',id)
@@ -37,11 +39,15 @@ def register_photo_routes(app,store,tasks,text_settings):
         config=image_settings() if purpose=='image' else text_settings()
         if existing:
             snapshot={k:v for k,v in config.items() if k not in ('key_present','paid_calls_enabled')}
+            if existing.get('archived'):
+                if existing.get('photo_request_fingerprint')!=fingerprint({'request':request,'settings':snapshot}):raise DomainError('IDEMPOTENCY_CONFLICT','相同幂等键对应不同照片请求',409)
+                return existing,None
             original_request=deepcopy(existing['request']['original_request'])
             if purpose=='prompt':original_request.setdefault('creative_direction','faithful')
             if purpose=='image':original_request.setdefault('expected_submission_prompt',None)
             if original_request!=request or existing['request']['settings_snapshot']!=snapshot:raise DomainError('IDEMPOTENCY_CONFLICT','相同幂等键对应不同照片请求',409)
             return existing,None
+        admit_run(store)
         version_match(p,body.base_revision)
         prompt_snapshot=deepcopy(p['prompt']);prompt_source='project'
         if purpose=='image':
@@ -63,6 +69,9 @@ def register_photo_routes(app,store,tasks,text_settings):
             run['request'].update(submission_prompt_text=submitted,submission_format_version=SUBMISSION_VERSION)
         preflight(run,config,purpose)
         context={'id':uid(),'project_id':None,'photo_project_id':p['id'],'revision':p['current_revision'],'message_ids':[],'memory_ids':[],'reference_ids':[],'summary':{'text':'','source_message_ids':[],'method':'photo-snapshot'},'messages':[],'memories':[],'valid':True,'created_at':now()};run['context_id']=context['id']
+        if purpose=='prompt':
+            snapshot=build_style_snapshot(store,'photo',p['id']);run['style_references_snapshot']=snapshot
+            context.update(style_reference_ids=[r['id'] for r in snapshot],style_references_snapshot=snapshot)
         store.put('context',context);store.put('run',run);return run,config
     def dispatch(run,config):
         if config is None:return
@@ -87,7 +96,7 @@ def register_photo_routes(app,store,tasks,text_settings):
             for task in list(tasks):
                 if task.get_name() in ids:task.cancel()
             paths.extend(receipt_path(store,rid) for rid in ids)
-            for kind in ('photo_revision','photo_proposal','photo_asset','photo_feedback','photo_approval','run','context'):
+            for kind in ('photo_revision','photo_proposal','photo_asset','photo_feedback','photo_approval','run','context','style_selection'):
                 for item in store.list(kind):
                     if item.get('photo_project_id')==project_id:
                         if kind=='photo_asset':paths.append(asset_path(item))
@@ -129,6 +138,8 @@ def register_photo_routes(app,store,tasks,text_settings):
             recoveries=[r for r in store.list('run') if r.get('recovery_of')==original_run_id]
             existing=next((r for r in recoveries if r['idempotency_key']==body.idempotency_key or r['status'] in ('queued','running','validating','succeeded')),None)
             if existing:return existing
+            if original.get('archived'):raise DomainError('RECOVERY_EXPIRED','原任务下载恢复保留期已结束',410)
+            admit_run(store)
             if original['status'] not in ('failed','interrupted'):raise DomainError('RECOVERY_NOT_AVAILABLE','仅失败或中断的Aliyun下载任务可恢复',409)
             config=deepcopy(original['request']['settings_snapshot'])
             if original['mode']!='openai-compatible' or config.get('response_format')!='aliyun_url':raise DomainError('RECOVERY_NOT_AVAILABLE','仅Aliyun URL结果支持无生成恢复',409)

@@ -1,4 +1,14 @@
 import sys
+import os
+import tempfile
+# Test and migration fixtures opt into SQLite explicitly. Production defaults to PostgreSQL.
+os.environ["STORE_BACKEND"]="sqlite"
+os.environ["DATA_DIR"]=tempfile.mkdtemp(prefix="aigc-test-collection-")
+os.environ["LLM_API_KEY"]=""
+os.environ["IMAGE_API_KEY"]=""
+os.environ["PAID_CALLS_ENABLED"]="false"
+os.environ["PAID_IMAGE_CALLS_ENABLED"]="false"
+os.environ.setdefault("EMBEDDING_MODE","disabled")
 from pathlib import Path
 import pytest
 

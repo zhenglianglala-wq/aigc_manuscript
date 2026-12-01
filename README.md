@@ -143,3 +143,11 @@ ZIP 校验照片引用、SHA256 与安全路径，恢复前验证到临时目录
 页面 `frontend/`；API/存储 `backend/`；角色 `agents/`；外部能力 `tools/`；方法 `skills/`；流程 `workflows/`；模板 `prompts/`；上下文 `context/`；记忆规则 `memory/`；程序检查 `tests/`；任务评估 `evals/`。
 
 常见问题：依赖缺失先运行 setup；连接失败核对端口；409 保留草稿后刷新比较；导出阻断先修复检查项；真实调用被拦截核对 Key、开关、模型、批准和预算。离线内容较模板化是预期限制，真实创作质量需要模型和人工评估。
+
+## 存储管理、增量摘要与参考素材
+
+已支持原文版本去重、context引用重建、消息编辑与增量摘要、容量限制和自动维护，以及照片/视频关键帧参考分析。设置页可查看容量、清理和回收空间。视频「参考与反馈」与照片Prompt页可上传素材、确认分析并选用画风/构图等维度。
+
+数据库自动从schema1事务升级到schema2；恢复旧备份后重新升级。升级前可先执行备份脚本。已升级库不能使用旧程序。全部配置、API、保留期限与测试边界见 [存储和参考素材设计](docs/storage-and-references.md)。真实视觉分析仍需支持多模态的模型和项目费用批准；离线分析不冒充真实识别。
+
+生产数据库现为 PostgreSQL 17 + pgvector。新环境先运行 `.venv/bin/python scripts/configure_postgres.py --start`；已有SQLite数据先备份并迁移空目标。episode支持本地中文向量语义检索，记忆支持重要性/必带/项目例外。部署、迁移、备份与运行边界见 [数据库与记忆运行手册](docs/postgresql-operations.md)。

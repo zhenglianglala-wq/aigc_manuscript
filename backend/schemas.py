@@ -83,6 +83,17 @@ class MemoryNew(Strict):
     keywords: list[str] = Field(default_factory=list,max_length=8)
     source_message_ids: list[str] = Field(default_factory=list,max_length=30)
     source_revision: int | None = Field(default=None,ge=1)
+    priority: int = Field(default=50,ge=0,le=100,strict=True)
+    pinned: bool = False
+    required: bool = False
+    conflict_key: str = Field(default='',max_length=80)
+    overrides_memory_ids: list[str] = Field(default_factory=list,max_length=20)
+    @field_validator('overrides_memory_ids')
+    @classmethod
+    def override_items(cls,items):
+        if len(set(items))!=len(items) or any(not x or len(x)>128 for x in items):
+            raise ValueError('Override IDs must be unique nonempty identifiers up to 128 characters')
+        return items
     @field_validator('keywords')
     @classmethod
     def keyword_items(cls,items):
@@ -95,8 +106,18 @@ class MemoryPatch(Strict):
     memory_type: MemoryType | None = None
     keywords: list[str] | None = Field(default=None,max_length=8)
     status: Literal['inactive'] | None = None
+    priority: int | None = Field(default=None,ge=0,le=100,strict=True)
+    pinned: bool | None = None
+    required: bool | None = None
+    conflict_key: str | None = Field(default=None,max_length=80)
+    overrides_memory_ids: list[str] | None = Field(default=None,max_length=20)
+    @field_validator('overrides_memory_ids')
+    @classmethod
+    def override_items(cls,items):
+        return MemoryNew.override_items(items) if items is not None else None
 class MemoryConfirm(Strict):
     expected_version: int = Field(ge=1)
+    confirm_negative_override: bool = False
 class ModelPatch(Strict):
     mode: Literal['fixture','openai-compatible'] | None = None
     base_url: str | None = None
@@ -155,3 +176,14 @@ class Beat(Strict):
     character_ids: list[str]
     scene_id: str
     continuity: str = ''
+
+
+class MessagePatch(Strict):
+    base_version: int = Field(ge=1)
+    content: str = Field(min_length=1,max_length=6000)
+
+    @field_validator("content")
+    @classmethod
+    def nonblank_content(cls,value):
+        if not value.strip():raise ValueError("消息内容不能为空")
+        return value

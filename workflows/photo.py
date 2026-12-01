@@ -8,6 +8,7 @@ from tools.prompt_quality import DIRECTIONS,photo_quality
 from tools.photo_guidance import scene_guidance
 from tools.photo_submission import frozen_image_prompt
 from tools.photo_model import generate_image,recover_image_receipt
+from backend.storage import check_data_capacity
 
 PROMPT_FIELDS=('subject','environment','composition','lighting','camera','style','color','mood','details')
 def compile_photo_prompt(prompt,brief,mode=None):
@@ -41,6 +42,7 @@ async def execute_photo(store,run_id,config):
             if config['mode']=='fixture':prompt=compile_photo_prompt(make_prompt(brief,request.get('instruction',''),request.get('creative_direction','faithful')),brief,'fixture')
             else:
                 payload={'task':'photo_prompt','creative_direction':DIRECTIONS[request.get('creative_direction','faithful')],'brief':brief,'current_prompt':request.get('prompt_snapshot'),'instruction':request.get('instruction',''),'writing_diagnosis':photo_quality(brief,request.get('prompt_snapshot')),'output_schema':PhotoPrompt.model_json_schema(),'rules':'只生成照片Prompt JSON，不生成图片。保留用户明确事实，构图和光线选择须一致，补充内容逐项记入assumptions，禁止内容只存元数据。confirmed必须false。' }
+                payload['style_references']=run.get('style_references_snapshot',[])
                 payload['scene_guidance']=scene_guidance(brief,request.get('creative_direction','faithful'),request.get('instruction',''))
                 with store.tx():
                     current=store.get('run',run_id)
@@ -59,6 +61,7 @@ async def execute_photo(store,run_id,config):
                 current=store.get('run',run_id)
                 if current['status']=='cancelled':return
                 store.get('photo_project',run['photo_project_id'])
+                if not store.get('context',run['context_id'])['valid']:raise DomainError('CONTEXT_INVALIDATED','参考素材已修改或删除，请重新生成',409)
                 proposal_id=uid();store.put('photo_proposal',{'id':proposal_id,'photo_project_id':run['photo_project_id'],'base_revision':run['base_revision'],'status':'pending','prompt':prompt,'creative_direction':request.get('creative_direction','faithful'),'quality':photo_quality(brief,prompt),'diff':{'prompt_changed':prompt!=request.get('prompt_snapshot')},'issues':checks['issues'],'created_at':now(),'run_id':run_id})
                 current.update(status='succeeded',proposal_id=proposal_id,result=checks,elapsed_seconds=round(time.monotonic()-began,3),updated_at=now());current['steps'].append({'step':'save_prompt_candidate','status':'succeeded','at':now()});store.put('run',current)
         else:
@@ -70,6 +73,7 @@ async def execute_photo(store,run_id,config):
                 if current['status']=='cancelled':return
                 store.get('photo_project',run['photo_project_id'])
                 id=uid();folder=store.path/'photo-assets';folder.mkdir(exist_ok=True);filename=id+'.'+ext;path=folder/filename
+                check_data_capacity(store,len(raw))
                 path.write_bytes(raw)
                 asset={'id':id,'run_id':run.get('recovery_of',run['id']),'recovery_run_id':run['id'] if run.get('recovery_of') else None,'photo_project_id':run['photo_project_id'],'prompt_revision':None if request.get('prompt_source')=='direct' else run['base_revision'],'prompt_source':request.get('prompt_source','project'),'source_project_revision':run['base_revision'],'prompt_text':frozen_image_prompt(request),'mode':config['mode'],'label':'离线占位图，非 AI 照片' if config['mode']=='fixture' else '外部图片模型生成','size':config['size'],'model':config['model'],'settings_snapshot':{k:v for k,v in config.items() if k not in ('key_present','paid_calls_enabled')},'mime_type':mime,'width':width,'height':height,'created_at':now(),'filename':filename,'preview_url':f'/api/photo-assets/{id}/preview','download_url':f'/api/photo-assets/{id}/download'}
                 store.put('photo_asset',asset)

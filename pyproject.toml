@@ -6,7 +6,9 @@ build-backend = "setuptools.build_meta"
 name = "aigc-script-studio"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["fastapi==0.115.12", "pydantic==2.11.3", "uvicorn==0.34.2", "httpx==0.28.1", "python-dotenv==1.1.0", "Pillow==11.2.1"]
+# psycopg and its pool: LGPL-3.0-only. fastembed: Apache-2.0;
+# the selected BAAI/bge-small-zh-v1.5 model has an MIT license.
+dependencies = ["fastapi==0.115.12", "pydantic==2.11.3", "uvicorn==0.34.2", "httpx==0.28.1", "python-dotenv==1.1.0", "Pillow==11.2.1", "psycopg[binary,pool]==3.3.9", "psycopg-pool==3.3.3", "fastembed==0.9.1"]
 
 [tool.setuptools.packages.find]
 include = ["backend*", "agents*", "tools*", "workflows*", "context*", "memory*"]

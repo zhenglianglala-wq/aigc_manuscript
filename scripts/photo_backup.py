@@ -34,6 +34,27 @@ def asset_records(database):
         return [json.loads(row[0]) for row in db.execute("SELECT value FROM entities WHERE kind='photo_asset'")]
 
 
+def reference_files(database):
+    from uuid import UUID
+    with sqlite3.connect(f'{Path(database).resolve().as_uri()}?mode=ro', uri=True) as db:
+        records = [json.loads(row[0]) for row in db.execute("SELECT value FROM entities WHERE kind='style_reference'")]
+    files=[]
+    for record in records:
+        identifier=record['id']
+        if str(UUID(identifier))!=identifier:raise ValueError('Invalid reference identifier')
+        for index,frame in enumerate(record['frames']):
+            if frame['filename']!=f'{index}.jpg':raise ValueError('Invalid reference frame')
+            files.append(f'style-references/{identifier}/{index}.jpg')
+    return files
+
+
+def checksum(file):
+    digest=hashlib.sha256()
+    with file.open('rb') as source:
+        while chunk:=source.read(1024*1024):digest.update(chunk)
+    return digest.hexdigest()
+
+
 def write_bundle(database, data_dir, destination):
     validate_database(database)
     destination = Path(destination)
@@ -46,9 +67,14 @@ def write_bundle(database, data_dir, destination):
         if not file.is_file() or file.is_symlink():
             raise ValueError(f'Missing or unsafe photo asset: {name}')
         files['photo-assets/' + name] = file
+    for name in reference_files(database):
+        file=Path(data_dir)/name
+        if not file.is_file() or file.is_symlink() or file.parent.is_symlink() or file.parent.parent.is_symlink():
+            raise ValueError('Missing or unsafe reference frame')
+        files[name]=file
     if sum(file.stat().st_size for file in files.values()) > MAX_BYTES:
         raise ValueError('Backup exceeds the first-release 512 MiB limit')
-    manifest = {'schema': 1, 'files': {name: hashlib.sha256(file.read_bytes()).hexdigest() for name, file in files.items()}}
+    manifest = {'schema': 1, 'files': {name: checksum(file) for name, file in files.items()}}
     destination.parent.mkdir(parents=True, exist_ok=True)
     staged = destination.with_name(destination.name + '.partial')
     try:
@@ -66,8 +92,7 @@ def create_bundle(store, destination):
     """API entry: hold SQLite writer lock across the coherent asset snapshot."""
     with store.lock, tempfile.TemporaryDirectory(prefix='photo-backup-') as directory:
         snapshot = Path(directory) / 'studio.sqlite3'
-        with sqlite3.connect(snapshot) as target:
-            store.conn.backup(target)
+        store.export_sqlite(snapshot)
         write_bundle(snapshot, store.path, destination)
 
 
@@ -90,9 +115,13 @@ def unpack_validated(source):
                 raise ValueError('Database missing from backup')
             for name, digest in hashes.items():
                 if name != 'studio.sqlite3':
-                    if not name.startswith('photo-assets/'):
-                        raise ValueError('Unsafe archive path')
-                    safe_filename(name.removeprefix('photo-assets/'))
+                    if name.startswith('photo-assets/'):
+                        safe_filename(name.removeprefix('photo-assets/'))
+                    elif name.startswith('style-references/'):
+                        from uuid import UUID
+                        parts=name.split('/')
+                        if len(parts)!=3 or str(UUID(parts[1]))!=parts[1] or parts[2] not in [f'{i}.jpg' for i in range(6)]:raise ValueError('Unsafe reference frame path')
+                    else:raise ValueError('Unsafe archive path')
                 info = archive.getinfo(name)
                 if info.is_dir() or stat.S_ISLNK(info.external_attr >> 16):
                     raise ValueError('Archive links are not allowed')
@@ -109,7 +138,7 @@ def unpack_validated(source):
                 if count != info.file_size or hasher.hexdigest() != digest:
                     raise ValueError('Backup checksum mismatch')
             validate_database(root / 'studio.sqlite3')
-            expected = {'studio.sqlite3'} | {'photo-assets/' + safe_filename(r['filename']) for r in asset_records(root / 'studio.sqlite3')}
+            expected = {'studio.sqlite3'} | {'photo-assets/' + safe_filename(r['filename']) for r in asset_records(root / 'studio.sqlite3')} | set(reference_files(root/'studio.sqlite3'))
             if expected != set(hashes):
                 raise ValueError('Photo asset references do not match backup files')
         yield root
@@ -140,8 +169,10 @@ def restore_bundle(source, data_dir, confirm=False):
                 shutil.copytree(extracted / 'photo-assets', staged / 'photo-assets')
             else:
                 (staged / 'photo-assets').mkdir()
+            if (extracted/'style-references').exists():shutil.copytree(extracted/'style-references',staged/'style-references')
+            else:(staged/'style-references').mkdir()
             try:
-                for name in ('studio.sqlite3', 'photo-assets'):
+                for name in ('studio.sqlite3', 'photo-assets', 'style-references'):
                     current = data_dir / name
                     if current.exists():
                         os.replace(current, preserved / name)

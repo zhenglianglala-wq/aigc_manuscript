@@ -143,3 +143,5 @@ PLAYWRIGHT_BROWSERS_PATH=/private/tmp/aigc-playwright node tests/e2e/layout.cjs
 - passed / actual browser + isolated fixture：7项扩展GUI全部通过，完整视频10阶段通过；真实请求延迟下保留故事/人物后写草稿、照片31项全量保存成功、图片地址改变后未知费用同意清除。证据和后续完整照片/旧审计复验见 `docs/testing-fixes-20261119.md`。
 - 本轮没有新增依赖或付费调用，使用独立8158/5208端口、临时SQLite/文件和fixture模型；MockTransport测试不连接真实供应商。新测试在导入应用前禁用dotenv加载。业务文件保留用户原有修改，未提交/推送。
 - 人物一致性边界未改变：本项目保存人物文字设定，通用视频Prompt重复相关描述；当前照片接口没有参考人像/固定seed，且本项目不直接生成视频或3D人物。实际人物身份、脸型和服装跨次生成的一致性未验收。
+
+2026-12-01：存储去重与维护、增量摘要、照片/视频参考、PostgreSQL+pgvector、中文语义检索和记忆项目例外完成；完整命令、结果、失败归因和运行边界见 [本批验收](validation-20261201.md)。

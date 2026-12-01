@@ -46,7 +46,8 @@ def extract_candidates(store,project,scan,scope,proposals):
         if content in existing or content in batch:skipped.append({'content':content[:60],'reason':'duplicate'});continue
         try:check_memory_limit(store,bucket,p['memory_type'])
         except DomainError:skipped.append({'content':content[:60],'reason':'capacity'});continue
-        mem={'id':uid(),'owner_id':'local-owner','scope':scope,'project_id':project_id,'content':content,'memory_type':p['memory_type'],'keywords':p['keywords'],'source_message_ids':p['source_message_ids'],'source_revision':None,'status':'candidate','version':1,'created_at':now(),'updated_at':now()}
+        # Extraction can suggest content, never authority or project exceptions.
+        mem={'id':uid(),'owner_id':'local-owner','scope':scope,'project_id':project_id,'content':content,'memory_type':p['memory_type'],'keywords':p['keywords'],'source_message_ids':p['source_message_ids'],'source_revision':None,'priority':50,'pinned':False,'required':False,'conflict_key':'','overrides_memory_ids':[],'override_target_versions':{},'negative_override_confirmed':False,'status':'candidate','version':1,'created_at':now(),'updated_at':now()}
         store.put('memory',mem);batch.add(content);created.append({'id':mem['id'],'content':content,'memory_type':p['memory_type'],'keywords':p['keywords']})
     return created,skipped
 
@@ -105,7 +106,7 @@ def invalidate(store,message_ids=(),memory_ids=()):
         for snap in snapshots:
             # previous_memory_ids are superseded-memory copies carried inside a
             # newer entry; deleting/editing the old memory invalidates the copy too.
-            if mids.intersection(snap['message_ids']) or memids.intersection(snap['memory_ids']) or memids.intersection(snap.get('previous_memory_ids') or []):
+            if mids.intersection(snap['message_ids']) or memids.intersection(snap['memory_ids']) or memids.intersection(snap.get('previous_memory_ids') or []) or memids.intersection(snap.get('overridden_memory_ids') or []):
                 if snap['id'] not in affected:affected.add(snap['id']);grew=True
         run_ids={r['id'] for r in runs if r.get('context_id') in affected}
         for m in messages:
@@ -119,6 +120,13 @@ def invalidate(store,message_ids=(),memory_ids=()):
     for run in runs:
         if run.get('context_id') in affected and run['status'] in ('queued','running','validating'):
             run.update(status='cancelled',error={'code':'CONTEXT_INVALIDATED','message':'上下文来源已删除或修改','retryable':False},updated_at=now());store.put('run',run)
+    affected_runs={r['id'] for r in runs if r.get('context_id') in affected}
+    for proposal in store.list('proposal'):
+        # Completed generation does not authorize later application of a stale
+        # source. Already applied revisions remain independent user artifacts.
+        if proposal.get('run_id') in affected_runs and proposal['status']=='pending':
+            proposal.update(status='dismissed',document={'story':None,'beats':[],'shots':[]},diff={'redacted':True},issues=[],source_invalidated=True,invalidation_reason='source_invalidated',updated_at=now())
+            store.put('proposal',proposal)
     for mem in store.list('memory'):
         if mids.intersection(mem['source_message_ids']) and mem['status']!='deleted':
             mem.update(status='inactive',updated_at=now());store.put('memory',mem)
@@ -132,7 +140,7 @@ def erase_source_outputs(store,message_ids):
     """
     mids=set(message_ids)
     memids={m['id'] for m in store.list('memory') if mids.intersection(m['source_message_ids'])}
-    contexts={c['id'] for c in store.list('context') if mids.intersection(c['message_ids']) or memids.intersection(c['memory_ids']) or memids.intersection(c.get('previous_memory_ids') or [])}
+    contexts={c['id'] for c in store.list('context') if mids.intersection(c['message_ids']) or memids.intersection(c['memory_ids']) or memids.intersection(c.get('previous_memory_ids') or []) or memids.intersection(c.get('overridden_memory_ids') or [])}
     runs={r['id'] for r in store.list('run') if r.get('context_id') in contexts}
     runs.update(m['run_id'] for m in store.list('message') if m['id'] in mids and m.get('run_id'))
     for r in store.list('run'):

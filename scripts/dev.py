@@ -30,26 +30,34 @@ def main() -> None:
     env["PATH"] = str(Path(node).parent) + os.pathsep + env.get("PATH", "")
     env["API_TARGET"] = f"http://127.0.0.1:{args.api_port}"
     env["VITE_API_TARGET"] = env["API_TARGET"]
+    vite=ROOT/'frontend/node_modules/vite/bin/vite.js'
+    web_command=([node,str(vite)] if vite.is_file() else command+["dev"])+["--host","127.0.0.1","--port",str(args.web_port)]
     commands = [
         ([sys.executable, "-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1",
           "--port", str(args.api_port)], ROOT),
-        (command + ["dev", "--host", "127.0.0.1", "--port", str(args.web_port)], ROOT / "frontend"),
+        (web_command, ROOT / "frontend"),
     ]
     children = []
+    interrupted=False
 
     def stop(*_: object) -> None:
         for child in children:
             if child.poll() is None:
                 child.terminate()
 
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
+    def interrupt(*_:object):
+        nonlocal interrupted
+        interrupted=True;stop()
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGINT, interrupt)
+    failed=0
     try:
         for command, cwd in commands:
             children.append(subprocess.Popen(command, cwd=cwd, env=env))
         print(f"Web: http://127.0.0.1:{args.web_port} | API: http://127.0.0.1:{args.api_port}", flush=True)
         while all(child.poll() is None for child in children):
             time.sleep(0.3)
+        if not interrupted:failed=next((child.returncode for child in children if child.poll() not in (None,0)),0)
     finally:
         stop()
         for child in children:
@@ -58,6 +66,7 @@ def main() -> None:
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()
+    if failed:raise SystemExit(failed)
 
 
 if __name__ == "__main__":
