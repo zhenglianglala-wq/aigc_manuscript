@@ -8,7 +8,7 @@ PATCH `/api/photo-projects/{id}` `{base_revision:N,title?:string,brief?:PhotoBri
 Structured PhotoPrompt `{subject,environment,composition,lighting,color,mood,details,negative_constraints:[],compiled_prompt,confirmed:false,generation_mode:"fixture"|"openai-compatible"}`. All fields strings except negative array, confirmed flag. Compiler derives positive prompt from six fields plus details; negative terms remain metadata.
 POST `/api/photo-projects/{id}/prompt-runs` `{base_revision:N,idempotency_key:"...",instruction:"",approval_id:null}` →202 Run. Run contains `project_id:null,photo_project_id:ID,kind:"photo_prompt",status,base_revision,mode,steps,usage,result,error,proposal_id` and normal id. Poll existing GET `/api/runs/{id}`, cancel existing POST `/cancel`. New prompt is a candidate, never silently replaces current.
 GET `/api/photo-projects/{id}/proposals` →array `{id,photo_project_id,base_revision,status:"pending",prompt,diff,created_at,run_id}`. POST `/api/photo-proposals/{id}/apply` `{base_revision:N}` →PhotoProject. POST `/dismiss` →Proposal.
-PATCH `/api/photo-projects/{id}/prompt` `{base_revision:N,changes:{subject?,environment?,composition?,lighting?,color?,mood?,details?,negative_constraints?}}` →PhotoProject; recompile atomically, reset confirmed=false. POST `/prompt/confirm` `{base_revision:N}` →PhotoProject new revision confirmed=true.
+PATCH `/api/photo-projects/{id}/prompt` `{base_revision:N,changes:{subject?,environment?,composition?,lighting?,color?,mood?,details?,negative_constraints?}}` →PhotoProject; recompile atomically, reset confirmed=false. POST `/prompt/confirm` `{base_revision:N}` →PhotoProject new revision confirmed=true. 2026-11-19 容量契约：编辑请求接收最多60条合并项，按当前简介 must_avoid 排除必带项并去重后，额外手动项最多30条；模型原始产出仍最多30条。持久化为与简介 must_avoid（≤30）去重合并后的列表、上限60；简介必带项不能由编辑请求移除。超限在写入前原子拒绝，编辑器可全量往返合并列表。
 GET `/api/photo-projects/{id}/revisions` →array `{version,parent_version,prompt,brief,title,source,created_at}`. POST `/revisions/{version}/restore` `{base_revision:N}` →PhotoProject new revision; restored prompt requires reconfirmation.
 GET `/api/photo-projects/{id}/exports?format=json|markdown` →attachment of current prompt. Missing prompt gives409.
 
@@ -52,3 +52,9 @@ Photo prompt run accepts creative_direction: faithful (default), cinematic, comm
 POST /api/photo-projects/{id}/quality: {base_revision,text?:string,baseline?:string}, text/baseline 1–16000 characters. Checks the original saved prompt/brief if text omitted; checks supplied raw text otherwise. Returns version, current/baseline evidence and advice, no aesthetic score or winner. Version mismatch409. Local read-only computation, no model call or approval consumed.
 
 POST /api/photo-assets/{id}/feedback: adherence/composition/lighting strict integers1–5, notes max2000 characters. Freezes asset ID, actual Prompt/model/settings/source revision and asset_mode, marked user-reported; not a model-quality assertion. GET /api/photo-projects/{id}/feedback lists project records. Included in SQLite backups; project deletion removes feedback. This does not generate images or automatically update prompts.
+
+### 照片提交格式1.0（2026-10-19）
+
+项目图片任务将正向Prompt与明确的避免段合并，冻结于request.submission_prompt_text，格式版本存于request.submission_format_version；资产prompt_text为实际提交文字。直接输入仍逐字发送。可选expected_submission_prompt用于绑定确认预览；不一致返回409 PHOTO_SUBMISSION_CHANGED，合并后超过50000字符返回422 PHOTO_SUBMISSION_TOO_LONG，均在供应商调用前拒绝。老客户端可省略预览绑定；官方前端始终传入。旧任务恢复按原快照读取，不追加当前规则。
+
+JSON导出新增submission_prompt_text和submission_format_version，保留photo_project及正向checks；Markdown、复制与生成预览使用完整项目提交文本。负约束在结构化数据中独立保存，不使用独立negative_prompt参数。

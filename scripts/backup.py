@@ -28,6 +28,22 @@ def validate(path: Path) -> None:
             photo_id = record.get("photo_project_id")
             if photo_id and ("photo_project", photo_id) not in entities:
                 raise ValueError(f"Dangling photo project reference: {kind}")
+            if kind == "workspace_state":
+                # Navigation is an optional bookmark, not a domain child row.
+                # Missing objects are cleaned on GET after deletion/restoration.
+                # SQL project_id stays null so photo navigation is not a video FK.
+                product = record.get("product")
+                if product not in ("video", "photo") or identifier != product or project_id is not None:
+                    raise ValueError("Invalid workspace navigation record")
+                selected = record.get("project_id")
+                expected_kind = "project" if product == "video" else "photo_project"
+                opposite_kind = "photo_project" if product == "video" else "project"
+                if selected and (expected_kind, selected) not in entities and (opposite_kind, selected) in entities:
+                    raise ValueError("Workspace project belongs to another product")
+                conversation_id = record.get("conversation_id")
+                conversation = entities.get(("conversation", conversation_id))
+                if conversation_id and (product != "video" or conversation and conversation.get("project_id") != selected):
+                    raise ValueError("Workspace conversation belongs to another project")
             if kind == "message" and ("conversation", record["conversation_id"]) not in entities:
                 raise ValueError("Dangling conversation reference")
         if db.execute("PRAGMA foreign_key_check").fetchall():

@@ -35,3 +35,20 @@ PATCH `/api/projects/{id}/story`: `{base_revision:N,changes:{title?,synopsis?,ch
 
 ## Message erasure and independent artifacts
 DELETE message/conversation redacts affected `Run.request.content/instruction/message_body` and `Run.result`, clears associated proposal copies, and marks proposals dismissed. Provenance-linked assistant echoes are redacted; derived memory bodies are tombstoned. Audit IDs/status/usage remain. Return includes `derived_outputs_redacted:true` and `retained_independent_artifacts:["applied_project_revisions","existing_backups"]`. Previously applied project versions are independent user artifacts, so deleting a message does not rewrite them; pre-existing backup copies are separately managed. This describes logical application deletion, not a forensic disk-erasure guarantee.
+
+## 本机偏好、工作位置与会话策略（2026-10-22）
+
+- GET/PATCH `/api/preferences`：theme、reduce_motion、solid_material、photo_style、photo_aspect_ratio、photo_direction、video_performance_mode；部分更新，Schema禁止额外字段，持久化SQLite，不接受密钥。
+- GET/PATCH `/api/workspace-state/{video|photo}`：project_id、conversation_id、view、side。产品和会话归属错误422；GET清理被删对象，旧非法视图回默认。null明确清空项目/会话。
+- POST `/api/projects/{id}/conversations`与PATCH `/api/conversations/{id}`支持title/context_policy。新默认isolated，旧无策略会话回填project_memory。列表新增message_count/last_message_at/active_run_count/updated_at，不返回别的会话正文。
+- 消息引用检查拒绝跨会话message指针；上下文标明conversation_id/context_policy/preferences_snapshot，策略修改不重写旧快照。
+- Brief.performance_mode=`standard|emotional_micro`，默认standard。仅模式/适配变更保留既有故事与动作，重编译Prompt。详细行为与未实现边界见session-preferences.md。
+
+2026-10-28：视频brief.duration_seconds与用户default_duration_seconds下限为1秒，上限120秒；1秒完整覆盖[0,1)。文字输入/输出价格、价格日期可留null，表示未知而非免费；真实调用仍须有效批准，未知价格须显式接受。
+
+## 记忆提炼与演化（2026-11-16）
+
+POST `/api/projects/{id}/runs` 新增 kind：`memory_extract`（body 可带 `scope:"project"|"user"`，默认 project）与 `memory_evolve`。两者复用 run 编排：幂等键、取消、批准门（真实模式必须有效批准）、运行记录与 usage。`memory_extract` 扫描项目最近 30 条未排除消息（用户与助手），产出 candidate 记忆（含 keywords 与 source_message_ids），与桶内重复或容量超限的候选逐条跳过并记入结果；`result={created:[{id,content,memory_type,keywords}],skipped:[{content,reason}],scanned:N}`。`memory_evolve` 以最近确认记忆为 target、同桶其他已确认记忆（≤40）为 peers 分析替代关系，产出 pending 演化提案；`result={created_proposals:[{id,memory_id,superseded_by,reason}],skipped:[{old_id,reason}],target}`；无已确认记忆创建即 409 `MEMORY_EVOLVE_EMPTY`。记忆确认时本地规则（内容互相包含；core 共享关键词；episode 不参与）自动产生 `source:"rule"` 提案。
+
+GET `/api/memories/evolutions?project_id=ID`：提案列表，可见性与 memories 一致；形状 `{id,scope,project_id,memory_id,superseded_by,reason,source:"rule"|"model",status:"pending"|"applied"|"dismissed",created_at,decided_at}`。
+POST `/api/memories/evolutions/{id}/apply`：旧记忆转 inactive 并写 `supersededBy`（版本+1），依赖上下文失效；提案已处理返回 409 `EVOLUTION_DECIDED`，相关记忆状态变化返回 409 `EVOLUTION_STALE`。POST `.../dismiss` 忽略提案，不影响记忆。替代链在注入时以 `previous` 呈现（“此前：……；已按你的确认调整”）。设计与边界见 docs/memory-design.md。

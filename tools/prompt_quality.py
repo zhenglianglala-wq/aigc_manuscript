@@ -1,5 +1,6 @@
 """Evidence-based writing checks, not an aesthetic score or model benchmark."""
 import re
+from tools.physics_guidance import physics_review
 
 VERSION = '1.0'
 DIRECTIONS = {
@@ -37,10 +38,11 @@ def photo_quality(brief, prompt=None, text=None):
         if a in text and b in text: add('POSSIBLE_CONFLICT', '可能存在冲突，请结合意图判断', a+' / '+b, '为这张照片选择一致的镜头或色彩方案；若是刻意效果，请保留并人工核查。', 'warning')
     if len(text) > 1800: add('PROMPT_DENSITY', '描述较长，可能削弱重点', str(len(text))+'字符', '先保留主体、构图与光线，再按一次一个变量的方式添加细节。')
     return {'rule_version': VERSION, 'character_count': len(text), 'checks': checks, 'issues': issues,
+            'physics_review':physics_review(brief,text),
             'scope': '本地启发式写作检查；不判断图像美感，不代表模型评分或生成成功率。'}
 
 
-def video_quality(document):
+def video_quality(document,brief=None):
     issues=[]
     beats=document.get('beats',[])
     for beat in beats:
@@ -51,4 +53,5 @@ def video_quality(document):
             issues.append({'second':beat['start_second'],'message':'镜头描述可能冲突','evidence':camera[:160],'suggestion':'确认是固定机位还是运动镜头。'})
     if len(beats)>=4 and len({b.get('action','') for b in beats})==1:
         issues.append({'second':None,'message':'多秒动作完全重复','evidence':beats[0].get('action','')[:160],'suggestion':'确认是否刻意停留；需要推进时，写出动作起点、变化与结束。'})
-    return {'rule_version':VERSION,'issues':issues,'scope':'写作建议，不改变结构检查结果；叙事与视觉效果仍需人工评估。'}
+    text=' '.join(b.get('visual','')+' '+b.get('action','') for b in beats)
+    return {'rule_version':VERSION,'issues':issues,'physics_review':physics_review(brief or {},text,'video'),'scope':'写作建议，不改变结构检查结果；叙事与视觉效果仍需人工评估。'}

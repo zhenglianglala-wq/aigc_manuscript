@@ -21,7 +21,7 @@ def test_motion_profile_keeps_later_actions_and_camera_changes():
     prompt=doc['shots'][0]['prompt']
     assert prompt.index('抬头')<prompt.index('转身')<prompt.index('跳下窗台')
     assert '镜头下摇' in prompt and '2–3秒' in prompt
-    assert doc['shots'][0]['profile_version']=='1.1'
+    assert doc['shots'][0]['profile_version']=='1.2'
 
 
 def test_video_overload_is_advisory_with_original_evidence():

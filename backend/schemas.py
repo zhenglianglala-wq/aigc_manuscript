@@ -6,7 +6,7 @@ class Strict(BaseModel):
 
 class Brief(Strict):
     description: str = Field(min_length=1, max_length=6000)
-    duration_seconds: int = Field(default=30, ge=5, le=120)
+    duration_seconds: int = Field(default=30, ge=1, le=120)
     aspect_ratio: Literal['16:9','9:16','1:1'] = '9:16'
     style: str = Field(default='电影感', max_length=200)
     language: str = Field(default='zh', max_length=20)
@@ -14,6 +14,7 @@ class Brief(Strict):
     must_include: list[str] = Field(default_factory=list, max_length=30)
     must_avoid: list[str] = Field(default_factory=list, max_length=30)
     prompt_profile: Literal['generic_text_to_video','motion_first_image_to_video'] = 'generic_text_to_video'
+    performance_mode: Literal['standard','emotional_micro'] = 'standard'
     @field_validator('must_include','must_avoid')
     @classmethod
     def constraints(cls, items):
@@ -33,14 +34,15 @@ class BaseRevision(Strict):
 class ProfilePatch(Strict):
     display_name: str | None = Field(default=None,min_length=1,max_length=100)
     language: str | None = Field(default=None,min_length=1,max_length=20)
-    default_duration_seconds: int | None = Field(default=None,ge=5,le=120)
+    default_duration_seconds: int | None = Field(default=None,ge=1,le=120)
     default_aspect_ratio: Literal['16:9','9:16','1:1'] | None = None
     default_style: str | None = Field(default=None,min_length=1,max_length=200)
 class RunRequest(Strict):
-    kind: Literal['expand','timeline','rewrite','check']
+    kind: Literal['expand','timeline','rewrite','check','memory_extract','memory_evolve']
     base_revision: int = Field(ge=1)
     idempotency_key: str = Field(min_length=1,max_length=128)
     instruction: str = Field(default='',max_length=6000)
+    scope: Literal['project','user'] | None = None
     start_second: int | None = Field(default=None,ge=0)
     end_second: int | None = Field(default=None,ge=1)
     locked_fields: list[Literal['visual','action','camera','dialogue','sound','continuity']] = Field(default_factory=list)
@@ -56,6 +58,10 @@ class BeatPatch(BaseRevision):
     changes: BeatChanges
 class ConversationNew(Strict):
     title: str = Field(default='创作讨论', min_length=1,max_length=200)
+    context_policy: Literal['isolated','project_memory'] = 'isolated'
+class ConversationPatch(Strict):
+    title: str | None = Field(default=None,min_length=1,max_length=200)
+    context_policy: Literal['isolated','project_memory'] | None = None
 class ReferencePointer(Strict):
     type: Literal['beat','shot','revision','message']
     id: str = Field(min_length=1,max_length=128)
@@ -67,15 +73,27 @@ class MessageNew(Strict):
     start_second: int | None = Field(default=None,ge=0)
     end_second: int | None = Field(default=None,ge=1)
     approval_id: str | None = None
+MemoryType=Literal['core','preference','episode','negative']
+
 class MemoryNew(Strict):
     scope: Literal['project','user'] = 'project'
     project_id: str | None = None
     content: str = Field(min_length=1,max_length=2000)
+    memory_type: MemoryType = 'preference'
+    keywords: list[str] = Field(default_factory=list,max_length=8)
     source_message_ids: list[str] = Field(default_factory=list,max_length=30)
     source_revision: int | None = Field(default=None,ge=1)
+    @field_validator('keywords')
+    @classmethod
+    def keyword_items(cls,items):
+        if any(not x or len(x)>30 for x in items):
+            raise ValueError('Keywords must be nonempty and at most 30 characters')
+        return items
 class MemoryPatch(Strict):
     expected_version: int = Field(ge=1)
     content: str | None = Field(default=None,min_length=1,max_length=2000)
+    memory_type: MemoryType | None = None
+    keywords: list[str] | None = Field(default=None,max_length=8)
     status: Literal['inactive'] | None = None
 class MemoryConfirm(Strict):
     expected_version: int = Field(ge=1)

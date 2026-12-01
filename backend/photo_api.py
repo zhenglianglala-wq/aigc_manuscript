@@ -7,6 +7,7 @@ from backend.store import DomainError,uid,now,dumps
 from backend.schemas import BaseRevision
 from backend.photo_schemas import *
 from tools.photo_model import require_approval,model_binding,validate_base_url,validate_aliyun_endpoint,load_image_receipt,receipt_path
+from tools.photo_submission import project_image_prompt,VERSION as SUBMISSION_VERSION
 from tools.prompt_quality import photo_quality
 from workflows.photo import execute_photo,compile_photo_prompt,check_photo_prompt
 
@@ -38,6 +39,7 @@ def register_photo_routes(app,store,tasks,text_settings):
             snapshot={k:v for k,v in config.items() if k not in ('key_present','paid_calls_enabled')}
             original_request=deepcopy(existing['request']['original_request'])
             if purpose=='prompt':original_request.setdefault('creative_direction','faithful')
+            if purpose=='image':original_request.setdefault('expected_submission_prompt',None)
             if original_request!=request or existing['request']['settings_snapshot']!=snapshot:raise DomainError('IDEMPOTENCY_CONFLICT','相同幂等键对应不同照片请求',409)
             return existing,None
         version_match(p,body.base_revision)
@@ -52,6 +54,13 @@ def register_photo_routes(app,store,tasks,text_settings):
                 check=check_photo_prompt(p['prompt'],p['brief'])
             if not check['valid']:raise DomainError('PHOTO_CONSTRAINT_FAILED','Prompt未满足硬约束，请修改后确认',409)
         run={'id':uid(),'project_id':None,'photo_project_id':p['id'],'kind':kind,'status':'queued','base_revision':p['current_revision'],'mode':config['mode'],'steps':[],'usage':{'input_tokens':0 if config['mode']=='fixture' else None,'output_tokens':0 if config['mode']=='fixture' else None,'cost':0 if config['mode']=='fixture' else None,'cost_status':'fixture' if config['mode']=='fixture' else 'unknown'},'result':None,'error':None,'proposal_id':None,'idempotency_key':body.idempotency_key,'created_at':now(),'updated_at':now(),'request':{**request,'original_request':request,'brief_snapshot':deepcopy(p['brief']),'prompt_snapshot':prompt_snapshot,'prompt_source':prompt_source,'settings_snapshot':{k:v for k,v in config.items() if k not in ('key_present','paid_calls_enabled')}}}
+        if purpose=='image':
+            submitted = body.direct_prompt if prompt_source=='direct' else project_image_prompt(prompt_snapshot,p['brief'])
+            if len(submitted)>50000:
+                raise DomainError('PHOTO_SUBMISSION_TOO_LONG','合并后的图片Prompt超过50000字符，请精简后重新确认',422)
+            if body.expected_submission_prompt is not None and body.expected_submission_prompt != submitted:
+                raise DomainError('PHOTO_SUBMISSION_CHANGED','提交文本与确认预览不一致，请刷新后重新确认',409)
+            run['request'].update(submission_prompt_text=submitted,submission_format_version=SUBMISSION_VERSION)
         preflight(run,config,purpose)
         context={'id':uid(),'project_id':None,'photo_project_id':p['id'],'revision':p['current_revision'],'message_ids':[],'memory_ids':[],'reference_ids':[],'summary':{'text':'','source_message_ids':[],'method':'photo-snapshot'},'messages':[],'memories':[],'valid':True,'created_at':now()};run['context_id']=context['id']
         store.put('context',context);store.put('run',run);return run,config
@@ -148,6 +157,9 @@ def register_photo_routes(app,store,tasks,text_settings):
         with store.tx():
             p=photo(project_id);version_match(p,body.base_revision)
             if not p['prompt']:raise DomainError('PHOTO_PROMPT_REQUIRED','请先生成并应用照片Prompt',409)
+            supplied=body.changes.negative_constraints
+            if supplied is not None and len(set(supplied)-set(p['brief']['must_avoid']))>30:
+                raise DomainError('INVALID_INPUT','简介约束之外的手动避免项最多30条',422)
             prompt=deepcopy(p['prompt']);prompt.update(body.changes.model_dump(exclude_none=True));prompt['confirmed']=False;prompt=compile_photo_prompt(prompt,p['brief']);return revised(p,prompt,'manual_prompt')
     @app.post('/api/photo-projects/{project_id}/prompt/confirm')
     def confirm(project_id:str,body:BaseRevision):
@@ -170,9 +182,9 @@ def register_photo_routes(app,store,tasks,text_settings):
         p=photo(project_id)
         if not p['prompt']:raise DomainError('PHOTO_PROMPT_REQUIRED','尚无照片Prompt',409)
         headers={'Content-Disposition':f'attachment; filename="photo-prompt-{project_id}.{"md" if format=="markdown" else "json"}"'}
-        if format=='json':return Response(dumps({'photo_project':p,'checks':check_photo_prompt(p['prompt'],p['brief']),'notice':'结构化照片Prompt；fixture为离线模板，效果未验证'}),media_type='application/json',headers=headers)
+        if format=='json':return Response(dumps({'photo_project':p,'submission_prompt_text':project_image_prompt(p['prompt'],p['brief']),'submission_format_version':SUBMISSION_VERSION,'checks':check_photo_prompt(p['prompt'],p['brief']),'notice':'结构化照片Prompt；fixture为离线模板，效果未验证'}),media_type='application/json',headers=headers)
         if format=='markdown':
-            text=f"# {p['title']}\n\n版本：{p['current_revision']} · 模式：{p['prompt']['generation_mode']} · 已确认：{p['prompt']['confirmed']}\n\n{p['prompt']['compiled_prompt']}\n\n负向约束（元数据，不自动发送）：{'、'.join(p['prompt']['negative_constraints'])}\n"
+            text=f"# {p['title']}\n\n版本：{p['current_revision']} · 模式：{p['prompt']['generation_mode']} · 已确认：{p['prompt']['confirmed']}\n\n{project_image_prompt(p['prompt'],p['brief'])}\n"
             return Response(text,media_type='text/markdown',headers=headers)
         raise DomainError('INVALID_FORMAT','照片Prompt导出仅支持json/markdown',422)
     def asset_path(a):

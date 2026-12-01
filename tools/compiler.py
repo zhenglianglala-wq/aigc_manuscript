@@ -3,7 +3,7 @@ from copy import deepcopy
 from tools.prompt_quality import video_quality
 PROFILES={
  'generic_text_to_video':{'label':'通用文生视频','version':'1.0','verified':False,'source':'https://deepmind.google/models/veo/prompt-guide/'},
- 'motion_first_image_to_video':{'label':'动作优先图生视频','version':'1.1','verified':False,'source':'https://help.runwayml.com/hc/en-us/articles/39789879462419-Gen-4-Video-Prompting-Guide'}
+ 'motion_first_image_to_video':{'label':'动作优先图生视频','version':'1.2','verified':False,'source':'https://help.runwayml.com/hc/en-us/articles/39789879462419-Gen-4-Video-Prompting-Guide'}
 }
 def compile_document(document,brief):
     doc=deepcopy(document);beats=doc.get('beats',[]);story=doc.get('story') or {}
@@ -11,7 +11,7 @@ def compile_document(document,brief):
     scenes={s['id']:s for s in story.get('scenes',[])}
     profile=brief.get('prompt_profile','generic_text_to_video')
     for b in beats:
-        if profile=='motion_first_image_to_video':b['prompt']=f"{b['action']}；{b['camera']}。动作平稳连续。"
+        if profile=='motion_first_image_to_video':b['prompt']=f"{b['action']}；{b['camera']}。{b.get('continuity','')}"
         else:
             fixed='；'.join(characters[c]['description'] for c in b['character_ids'] if c in characters)
             b['prompt']=f"{brief['style']}，{brief['aspect_ratio']}。{fixed}。{scenes.get(b['scene_id'],{}).get('description','')}。{b['visual']}。{b['action']}；{b['camera']}。{b['continuity']}"
@@ -25,11 +25,14 @@ def compile_document(document,brief):
         start=group[0]['start_second']
         if not group:continue
         unique=lambda key:list(dict.fromkeys(b[key] for b in group if b[key]))
-        if profile=='motion_first_image_to_video':prompt='；'.join(f"{b['start_second']-start}–{b['end_second']-start}秒：{b['action']}；{b['camera']}" for b in group)+'。运动衔接自然。'
+        if profile=='motion_first_image_to_video':prompt='；'.join(f"{b['start_second']-start}–{b['end_second']-start}秒：{b['action']}；{b['camera']}；{b.get('continuity','')}" for b in group)
         else:
             fixed='；'.join(characters[c]['description'] for c in group[0]['character_ids'] if c in characters)
             scene=scenes.get(group[0]['scene_id'],{}).get('description','')
-            prompt=f"{brief['style']}，{brief['aspect_ratio']}。{fixed}。{scene}。"+'；'.join(unique('visual')+unique('action')+unique('camera'))
+            prompt=f"{brief['style']}，{brief['aspect_ratio']}。{fixed}。{scene}。"
+            if brief.get('performance_mode')=='emotional_micro':
+                prompt+='；'.join(f"{b['start_second']-start}–{b['end_second']-start}秒：{b['visual']}；{b['action']}；{b['camera']}；{b.get('continuity','')}" for b in group)
+            else:prompt+='；'.join(unique('visual')+unique('action')+unique('camera'))
         shots.append({'id':f'shot-{start}','start_second':group[0]['start_second'],'end_second':group[-1]['end_second'],'prompt':prompt,'beat_seconds':[b['start_second'] for b in group],'continuity':'保持人物、道具与场景一致','profile':profile,'profile_version':PROFILES[profile]['version'],'capability_verified':False})
     doc['shots']=shots;doc['prompt_profile']=profile;doc['prompt_profile_metadata']=PROFILES[profile]
     doc['negative_constraints']=brief['must_avoid'];doc['negative_constraints_exported_as_prompt']=False
@@ -56,4 +59,4 @@ def check_document(doc,brief,require_timeline=False):
     for x in brief['must_avoid']:
         if x in rendered:add('MUST_AVOID',f'出现禁止内容：{x}')
     # Rules check explicit IDs and constraints; visual continuity still requires human review.
-    return {'valid':not any(x['severity']=='error' for x in issues),'issues':issues,'human_review_required':['叙事节奏','视觉连续性','外部模型实际执行'],'scope':'mechanical','writing_review':video_quality(doc)}
+    return {'valid':not any(x['severity']=='error' for x in issues),'issues':issues,'human_review_required':['叙事节奏','视觉连续性','物理可见证据','外部模型实际执行'],'scope':'mechanical','writing_review':video_quality(doc,brief)}

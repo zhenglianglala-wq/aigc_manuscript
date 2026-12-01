@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 from datetime import datetime,timezone
 import httpx
 from backend.store import DomainError,now
+from tools.photo_submission import frozen_image_prompt
 
 MAX_IMAGE_BYTES=20*1024*1024
 IMAGE_BINDING=('base_url','model','size','response_format','estimated_price_per_image')
@@ -199,7 +200,7 @@ async def generate_image(store,run,config):
         current['steps'].append({'step':'image_request','attempt':1,'status':'running','model':config['model'],'at':now()});store.put('run',current)
     success=False;usage={}
     try:
-        body={'model':config['model'],'prompt':run['request']['prompt_snapshot']['compiled_prompt'],'size':config['size'],'n':1}
+        body={'model':config['model'],'prompt':frozen_image_prompt(run['request']),'size':config['size'],'n':1}
         if config['response_format']=='b64_json':body['response_format']='b64_json'
         if aliyun:body['prompt_extend']=False
         async with httpx.AsyncClient(timeout=httpx.Timeout(600 if aliyun else 120,connect=15),follow_redirects=False,trust_env=False) as client:

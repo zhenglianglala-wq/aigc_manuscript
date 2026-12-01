@@ -11,6 +11,7 @@ import sys
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--data-dir', required=True)
 parser.add_argument('--port', type=int, default=8120)
+parser.add_argument('--workspace-delay', type=float, default=0, help='Delay workspace reads for startup race regression')
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 target = Path(args.data_dir).resolve()
@@ -47,6 +48,12 @@ async def vendor(request):
 original = httpx.AsyncClient
 httpx.AsyncClient = lambda **kw: original(transport=httpx.MockTransport(vendor), **kw)
 from backend.main import app
+
+@app.middleware('http')
+async def delayed_workspace(request,call_next):
+    if request.method=='GET' and request.url.path.startswith('/api/workspace-state/') and args.workspace_delay>0:
+        await asyncio.sleep(min(args.workspace_delay,5))
+    return await call_next(request)
 
 @app.get('/api/test/metrics')
 def metrics():

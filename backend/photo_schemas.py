@@ -30,7 +30,9 @@ class PhotoPrompt(Strict):
     color: str = Field(min_length=1,max_length=2000)
     mood: str = Field(min_length=1,max_length=2000)
     details: str = Field(default='',max_length=4000)
-    negative_constraints: list[str] = Field(default_factory=list,max_length=30)
+    # Persisted/editor values include brief must_avoid (<=30) plus <=30 manual
+    # terms. Model output keeps its separate <=30 gate in the workflow.
+    negative_constraints: list[str] = Field(default_factory=list,max_length=60)
     assumptions: list[Annotated[str,StringConstraints(min_length=1,max_length=600)]] = Field(default_factory=list,max_length=16)
     compiled_prompt: str = ''
     confirmed: bool = False
@@ -45,7 +47,9 @@ class PhotoPromptChanges(Strict):
     color: str | None = Field(default=None,min_length=1,max_length=2000)
     mood: str | None = Field(default=None,min_length=1,max_length=2000)
     details: str | None = Field(default=None,max_length=4000)
-    negative_constraints: list[str] | None = Field(default=None,max_length=30)
+    # The editor round-trips the merged list. edit_prompt checks that terms
+    # outside the current brief's must_avoid still occupy at most 30 slots.
+    negative_constraints: list[str] | None = Field(default=None,max_length=60)
 class PhotoPromptPatch(BaseRevision):
     changes: PhotoPromptChanges
 class PhotoPromptRun(BaseRevision):
@@ -54,6 +58,7 @@ class PhotoPromptRun(BaseRevision):
     instruction: str = Field(default='',max_length=6000)
     approval_id: str | None = None
 class PhotoImageRun(BaseRevision):
+    expected_submission_prompt: Annotated[str,StringConstraints(strip_whitespace=False,max_length=50000)] | None = None
     direct_prompt: Annotated[str,StringConstraints(strip_whitespace=False,min_length=1,max_length=16000)] | None = None
     confirm_direct_prompt: bool = False
     @field_validator('direct_prompt')

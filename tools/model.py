@@ -4,6 +4,7 @@ from pathlib import Path
 import httpx
 from datetime import datetime,timezone
 from backend.store import DomainError,now
+from context.assembly import render_memory_block
 
 async def complete(store,run,settings,approval_id,payload,approval_kind="approval"):
     key=os.environ.get('LLM_API_KEY','')
@@ -12,6 +13,12 @@ async def complete(store,run,settings,approval_id,payload,approval_kind="approva
     if not settings.get('model') or not settings.get('base_url'):raise DomainError('MODEL_NOT_CONFIGURED','模型或服务地址未配置',400)
     rules=json.loads((Path(__file__).resolve().parents[1]/'prompts'/'roles.json').read_text())
     system=rules['boundary']+' '+rules['roles'].get(run.get('kind','chat'),rules['roles']['chat'])
+    # Memory block renders from the run's frozen context snapshot. Photo payloads
+    # carry no 'context' key and stay memory-free (docs/memory-design.md §5.5).
+    ctx=payload.get('context') if isinstance(payload,dict) else None
+    if ctx is not None:
+        block=render_memory_block(ctx.get('memories') or [],True)
+        if block:system=system+'\n\n'+block
     messages=[{'role':'system','content':system},{'role':'user','content':json.dumps(payload,ensure_ascii=False)}]
     for attempt in range(3):
         t=time.monotonic()

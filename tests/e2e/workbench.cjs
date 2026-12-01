@@ -142,6 +142,7 @@ async function main() {
    await expect(page.locator('.message.assistant')).toHaveCount(1);
    await expect(page.getByRole('textbox',{name:'你的想法',exact:true})).toHaveValue('');
    assert.equal((await getProject(firstId)).current_revision,savedVersion);
+   await page.locator('.message.user').getByText('消息操作',{exact:true}).click();
    await page.locator('.message.user').getByRole('button',{name:'提取记忆候选',exact:true}).click();
    await expect(page.getByRole('button',{name:'确认记忆',exact:true})).toBeVisible();
    const memories=await (await api.get(`/api/memories?project_id=${firstId}`)).json();assert.equal(memories[0].status,'candidate');
@@ -176,8 +177,10 @@ async function main() {
  });
  await step('Keyboard, 200% zoom, narrow and reduced solid material',async()=>{
    await page.getByRole('button',{name:'⚙ 设置',exact:true}).click();
-   await page.getByLabel('使用实色材质，减少透明度',{exact:true}).check();
+   await page.getByLabel('使用实色材质',{exact:true}).check();
    await page.getByLabel('减少动态效果',{exact:true}).check();
+   await page.getByRole('button',{name:'保存工作台偏好',exact:true}).click();
+   await expect(page.getByRole('button',{name:'保存工作台偏好',exact:true})).toBeDisabled();
    await page.emulateMedia({reducedMotion:'reduce'});
    // Reflow-equivalent 200% emulation; not a claim about OS/browser menu zoom.
    await page.setViewportSize({width:720,height:500});

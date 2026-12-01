@@ -59,3 +59,35 @@ def test_legacy_prompt_run_without_direction_remains_idempotent(client):
     repeat=client.post(f"/api/photo-projects/{p['id']}/prompt-runs",json=body)
     assert repeat.status_code==202 and repeat.json()['id']==run['id']
     assert client.post(f"/api/photo-projects/{p['id']}/prompt-runs",json={**body,'creative_direction':'cinematic'}).status_code==409
+
+
+def test_real_prompt_workflow_passes_scene_guidance_without_extra_calls(client,monkeypatch):
+    from agents.photo_fixture import make_prompt
+    from test_photos import approval
+    p=new_photo(client,'方形摄影海报，纯色背景与浅景深，标题准确为“春日来信”')
+    calls=[]
+    async def capture(store,run,config,approval_id,payload,**kwargs):
+        calls.append(payload)
+        return make_prompt(payload['brief'])
+    async def forbidden(*args,**kwargs):raise AssertionError('Prompt writing cannot generate images')
+    monkeypatch.setattr('workflows.photo.complete',capture)
+    monkeypatch.setattr('workflows.photo.generate_image',forbidden)
+    monkeypatch.setenv('LLM_API_KEY','test-placeholder')
+    monkeypatch.setenv('PAID_CALLS_ENABLED','true')
+    assert client.patch('/api/settings/model',json={'mode':'openai-compatible','base_url':'https://invalid.example/v1','model':'mock-text'}).status_code==200
+    ap=approval(client,p,'prompt')
+    response=client.post(f"/api/photo-projects/{p['id']}/prompt-runs",json={'base_revision':1,'idempotency_key':'scene-guidance','approval_id':ap['id']})
+    assert response.status_code==202
+    run=done(client,response.json())
+    assert run['status']=='succeeded' and len(calls)==1
+    assert 'typography' in calls[0]['scene_guidance']['profiles']
+    assert calls[0]['scene_guidance']['physics']['medium']=='photo'
+    assert calls[0]['scene_guidance']['physics']['verification_status']=='not_visually_verified'
+    assert run['request']['writing_guidance_snapshot']==calls[0]['scene_guidance']
+    assert calls[0]['brief']==p['brief']
+    assert calls[0]['current_prompt'] is None
+    repeat=client.post(f"/api/photo-projects/{p['id']}/prompt-runs",json={'base_revision':1,'idempotency_key':'scene-guidance','approval_id':ap['id']})
+    assert repeat.status_code==202 and repeat.json()['id']==run['id'] and len(calls)==1
+    assert repeat.json()['request']['writing_guidance_snapshot']==calls[0]['scene_guidance']
+    assert client.get(f"/api/photo-projects/{p['id']}").json()==p
+    assert client.get(f"/api/photo-projects/{p['id']}/assets").json()==[]

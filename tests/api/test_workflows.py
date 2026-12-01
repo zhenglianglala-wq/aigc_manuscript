@@ -37,8 +37,8 @@ def timeline(client):
     p = res.json()
     return apply(client, p, run(client, p, "timeline"))
 
-def conversation(client, p):
-    res = client.post(f"/api/projects/{p['id']}/conversations", json={"title": "测试讨论"})
+def conversation(client, p, context_policy="isolated"):
+    res = client.post(f"/api/projects/{p['id']}/conversations", json={"title": "测试讨论", "context_policy": context_policy})
     assert res.status_code == 201, res.text
     return res.json()
 
@@ -49,7 +49,7 @@ def chat(client, c, content="保留蓝色外套", **kwargs):
     return r
 
 def test_input_boundary(client):
-    for description, duration in [(" ", 5), ("a" * 6001, 5), ("正常", 4), ("正常", 121)]:
+    for description, duration in [(" ", 5), ("a" * 6001, 5), ("正常", 0), ("正常", 121)]:
         res = client.post("/api/projects", json={"brief": {"description": description, "duration_seconds": duration}})
         assert res.status_code == 422
     assert client.get("/api/projects").json() == []
@@ -100,7 +100,7 @@ def test_generation_idempotency_and_scope(client):
 
 def test_chat_memory_isolation_confirmation_deletion(client):
     a, b = project(client, "甲的故事"), project(client, "乙的故事")
-    ca, cb = conversation(client, a), conversation(client, b)
+    ca, cb = conversation(client, a, context_policy="project_memory"), conversation(client, b, context_policy="project_memory")
     first = chat(client, ca)
     message = next(m for m in client.get(f"/api/conversations/{ca['id']}/messages").json() if m["role"] == "user")
     before = client.get(f"/api/projects/{a['id']}").json()
@@ -233,7 +233,7 @@ def test_approval_bound_to_model_configuration(client, monkeypatch):
     assert client.get(f"/api/projects/{p['id']}/runs").json() == []
 
 def test_sourced_memory_can_edit_reconfirm_and_excludes_old_source(client):
-    p = project(client); c = conversation(client, p); chat(client, c, "旧蓝衣偏好")
+    p = project(client); c = conversation(client, p, context_policy="project_memory"); chat(client, c, "旧蓝衣偏好")
     source = next(m for m in client.get(f"/api/conversations/{c['id']}/messages").json() if m["role"] == "user")
     memory = client.post("/api/memories", json={"scope": "project", "project_id": p["id"], "content": "蓝衣", "source_message_ids": [source["id"]]}).json()
     memory = client.post(f"/api/memories/{memory['id']}/confirm", json={"expected_version": memory["version"]}).json()

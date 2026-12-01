@@ -27,6 +27,17 @@ class Store:
         with self.tx():
             if not self.get('profile','owner',False):
                 self.put('profile',{'id':'owner','owner_id':'local-owner','display_name':'创作者','language':'zh','default_duration_seconds':30,'default_aspect_ratio':'9:16','default_style':'电影感'})
+            if not self.get('preferences','owner',False):
+                from backend.workspace_state import PREFERENCE_DEFAULTS
+                self.put('preferences',{'id':'owner','owner_id':'local-owner',**PREFERENCE_DEFAULTS})
+            for c in self.list('conversation'):
+                if 'context_policy' not in c:
+                    c.update(context_policy='project_memory',legacy_context_policy=True,updated_at=c.get('updated_at',c.get('created_at',now())));self.put('conversation',c)
+            for m in self.list('memory'):
+                if 'memory_type' not in m:
+                    # Field backfill is a migration, not a content edit: version/updated_at untouched,
+                    # so legacy memories do not drop back to candidate (docs/memory-design.md §9).
+                    m.update(memory_type='preference');self.put('memory',m)
             for r in self.list('run'):
                 if r['status'] in ('queued','running','validating'):
                     r.update(status='interrupted',error={'code':'INTERRUPTED','message':'服务重启，请手动重试','retryable':True},updated_at=now());self.put('run',r)
@@ -47,7 +58,7 @@ class Store:
             rows=self.conn.execute('SELECT value FROM entities WHERE kind=?'+(' AND project_id=?' if project_id is not None else '')+' ORDER BY rowid',(kind,project_id) if project_id is not None else (kind,)).fetchall()
         return [json.loads(x[0]) for x in rows]
     def put(self,kind,value):
-        self.conn.execute('INSERT INTO entities(kind,id,project_id,value) VALUES(?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET project_id=excluded.project_id,value=excluded.value',(kind,str(value['id']),value.get('project_id'),dumps(value)))
+        self.conn.execute('INSERT INTO entities(kind,id,project_id,value) VALUES(?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET project_id=excluded.project_id,value=excluded.value',(kind,str(value['id']),None if kind=='workspace_state' else value.get('project_id'),dumps(value)))
     def delete(self,kind,id):self.conn.execute('DELETE FROM entities WHERE kind=? AND id=?',(kind,str(id)))
     def project(self,id):return self.get('project',id)
     def match_version(self,p,base):

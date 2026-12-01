@@ -258,3 +258,51 @@ def test_direct_prompt_image_needs_explicit_confirmation_but_no_llm_or_project_p
     current=client.get(f"/api/photo-projects/{p['id']}").json();assert current['prompt'] is None and current['current_revision']==1
     asset=client.get(f"/api/photo-projects/{p['id']}/assets").json()[0]
     assert asset['prompt_revision'] is None and asset['prompt_source']=='direct' and asset['source_project_revision']==1 and asset['prompt_text']==direct
+
+
+def test_project_negatives_reach_provider_export_and_asset_with_preview_guard(client,monkeypatch):
+    p=client.post('/api/photo-projects',json={'brief':{'description':'橡胶球底部接触地面','must_avoid':['人物','手']}}).json()
+    p=generated_prompt(client,p)
+    p=client.patch(f"/api/photo-projects/{p['id']}/prompt",json={'base_revision':p['current_revision'],'changes':{'negative_constraints':['人物','手']}}).json()
+    p=client.post(f"/api/photo-projects/{p['id']}/prompt/confirm",json={'base_revision':p['current_revision']}).json()
+    exported=client.get(f"/api/photo-projects/{p['id']}/exports").json()
+    expected=p['prompt']['compiled_prompt']+'\n\n避免内容（以下为禁止项）：["人物","手"]'
+    assert exported['submission_prompt_text']==expected
+    assert expected in client.get(f"/api/photo-projects/{p['id']}/exports?format=markdown").text
+    assert exported['checks']['valid']
+    calls=[]
+    def handler(req):
+        calls.append(json.loads(req.content))
+        return httpx.Response(200,json={'data':[{'b64_json':base64.b64encode(png_bytes()).decode()}]})
+    image_transport(monkeypatch,handler);image_config(client)
+    ap=approval(client,p)
+    # A stale or incorrectly formatted preview must fail before the paid attempt.
+    bad=image_run(client,p,approval_id=ap['id'],expected_submission_prompt='旧预览')
+    assert bad.status_code==409 and not calls
+    body={'base_revision':p['current_revision'],'idempotency_key':'negative-forwarding','approval_id':ap['id'],'expected_submission_prompt':expected}
+    route=f"/api/photo-projects/{p['id']}/image-runs"
+    response=client.post(route,json=body);assert response.status_code==202,response.text
+    record=done(client,response.json());assert record['status']=='succeeded',record
+    assert calls[0]['prompt']==expected and 'negative_prompt' not in calls[0]
+    assert record['request']['submission_prompt_text']==expected
+    assert record['request']['prompt_snapshot']['compiled_prompt']==p['prompt']['compiled_prompt']
+    assert client.get(f"/api/photo-projects/{p['id']}/assets").json()[0]['prompt_text']==expected
+    again=client.post(route,json=body)
+    assert again.status_code==202 and again.json()['id']==record['id'] and len(calls)==1
+
+
+def test_direct_preview_binding_preserves_whitespace_without_project_negatives(client,monkeypatch):
+    p=new_photo(client,'杯子')
+    calls=[]
+    def handler(req):
+        calls.append(json.loads(req.content)['prompt'])
+        return httpx.Response(200,json={'data':[{'b64_json':base64.b64encode(png_bytes()).decode()}]})
+    image_transport(monkeypatch,handler);image_config(client)
+    ap=approval(client,p)
+    direct='  一杯咖啡\n不要人物  '
+    r=image_run(client,p,direct_prompt=direct,confirm_direct_prompt=True,expected_submission_prompt=direct,approval_id=ap['id'])
+    assert r.status_code==202,r.text
+    record=done(client,r.json());assert record['status']=='succeeded',record
+    assert calls==[direct]
+    assert record['request']['submission_prompt_text']==direct
+    assert client.get(f"/api/photo-projects/{p['id']}/assets").json()[0]['prompt_text']==direct

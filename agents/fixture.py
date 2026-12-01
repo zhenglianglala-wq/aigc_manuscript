@@ -32,3 +32,20 @@ def rewrite(brief,document,start,end,instruction,locked):
     return compile_document(doc,brief)
 def chat(content,brief):
     return f'【离线示例回复】已记录你的想法：“{content}”。当前项目主题为“{brief["description"][:80]}”。可以先明确角色目标，再调整转折和结尾；如需改剧本，请选择“生成修改候选”，应用前不会改变正式版本。'
+
+def extract(scan):
+    """Deterministic extraction sample: short user messages become preference
+    candidates verbatim-derived from the source. Fixture only, not inference."""
+    cands=[]
+    for i,m in enumerate(scan):
+        if m['role']!='user':continue
+        text=m['content'].strip()
+        if not text or len(text)>120:continue
+        cands.append({'memory_type':'preference','content':text[:100],'keywords':[],'source_indexes':[i]})
+        if len(cands)>=2:break
+    return {'candidates':cands}
+
+def evolve(target,others):
+    from memory.lifecycle import rule_conflicts
+    if not target:return {'conflicts':[]}
+    return {'conflicts':[{'old_id':m['id'],'reason':r} for m,r in rule_conflicts(target,others)]}
