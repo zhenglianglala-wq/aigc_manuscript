@@ -15,10 +15,11 @@ from backend.store import DomainError,now,uid,dumps
 from backend.database import create_store
 from backend.schemas import *
 from context.assembly import assemble, assemble_conversation_history
-from memory.lifecycle import invalidate,erase_source_outputs,check_memory_limit,memory_bucket,type_of,confirmed_conflicts,create_evolution_proposals,evolution_compatible,invalidate_pending_policy_contexts
+from memory.lifecycle import invalidate,check_memory_limit,memory_bucket,type_of,confirmed_conflicts,create_evolution_proposals,evolution_compatible,invalidate_pending_policy_contexts
 from tools.compiler import compile_document,check_document,PROFILES
 from workflows.runner import execute
 from memory.resolution import validate_memory_policy
+from memory.source_repair import reconcile_message_changes
 from memory.semantic import prepare_retrieval,assert_retrieval_current,read_semantic_status,reindex_memories
 from backend.storage import maintain,storage_stats,admit_run,check_data_capacity,request_matches,fingerprint,bind_capacity
 
@@ -180,8 +181,7 @@ def create_app(data_dir=None):
             for task in list(tasks):
                 if task.get_name() in ids:task.cancel()
             message_ids=[m['id'] for m in store.list('message',project_id)]
-            affected=invalidate(store,message_ids=message_ids)
-            erase_source_outputs(store,affected)
+            reconcile_message_changes(store, dict.fromkeys(message_ids))
             for kind in ('run','proposal','message','conversation','context','memory','evolution','revision','reference','feedback','approval','style_selection'):
                 for entity in store.list(kind,project_id):
                     if kind=='message':store.put('excluded_source',{'id':entity['id'],'reason':'project_deleted'})
@@ -342,27 +342,38 @@ def create_app(data_dir=None):
             if m['role']!='user':raise DomainError('MESSAGE_NOT_EDITABLE','仅可编辑用户原文',409)
             if m.get('version',1)!=body.base_version:raise DomainError('MESSAGE_CONFLICT','消息版本已改变，请刷新后比较',409)
             if m['content']==body.content:return m
-            affected=invalidate(store,message_ids=[message_id]);erase_source_outputs(store,affected)
+            old_content = m['content']
             m.update(content=body.content,version=m.get('version',1)+1,updated_at=now());store.put('message',m)
+            reconcile_message_changes(store, {message_id: (old_content, body.content)})
             from backend.content_store import collect_content
             collect_content(store)
             return m
-    def delete_message(m):
-        store.put('excluded_source',{'id':m['id'],'reason':'source_deleted'});affected=invalidate(store,message_ids=[m['id']]);erase_source_outputs(store,affected);store.delete('message',m['id'])
+    def delete_messages(message_ids):
+        for identifier in message_ids:
+            store.put('excluded_source', {'id': identifier, 'reason': 'source_deleted'})
+        reconcile_message_changes(store, dict.fromkeys(message_ids))
+        for identifier in message_ids:
+            store.delete('message', identifier)
         from backend.content_store import collect_content
         collect_content(store)
+
     @app.delete('/api/messages/{message_id}')
     def message_delete(message_id:str):
-        with store.tx():delete_message(store.get('message',message_id))
-        return {'deleted':True,'derived_outputs_redacted':True,'retained_independent_artifacts':['applied_project_revisions','existing_backups']}
+        with store.tx():
+            store.get('message', message_id)
+            delete_messages([message_id])
+        return {'deleted': True, 'derived_outputs_redacted': True, 'source_repair': 'rule_based',
+                'retained_independent_artifacts': ['applied_project_revisions', 'existing_backups']}
+
     @app.delete('/api/conversations/{conversation_id}')
     def conversation_delete(conversation_id:str):
         with store.tx():
             c=store.get('conversation',conversation_id)
-            for m in store.list('message',c['project_id']):
-                if m['conversation_id']==conversation_id:delete_message(m)
+            delete_messages([m['id'] for m in store.list('message', c['project_id'])
+                             if m['conversation_id'] == conversation_id])
             store.delete('conversation',conversation_id)
-        return {'deleted':True,'derived_outputs_redacted':True,'retained_independent_artifacts':['applied_project_revisions','existing_backups']}
+        return {'deleted': True, 'derived_outputs_redacted': True, 'source_repair': 'rule_based',
+                'retained_independent_artifacts': ['applied_project_revisions', 'existing_backups']}
     @app.get('/api/memories/semantic/status')
     async def semantic_read():return await read_semantic_status(store)
     @app.post('/api/memories/semantic/reindex')

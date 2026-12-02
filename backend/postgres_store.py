@@ -232,9 +232,9 @@ class PostgresStore(Store):
         with self._read_transaction():
             return super().get(kind, id, required)
 
-    def list(self, kind, project_id=None):
+    def list(self, kind, project_id=None, *, decode=True):
         with self._read_transaction():
-            return super().list(kind, project_id)
+            return super().list(kind, project_id, decode=decode)
 
     def _json_text(self, field):
         return f"(value::jsonb->>'{field}')"

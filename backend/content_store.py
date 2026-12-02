@@ -63,7 +63,7 @@ def encode_entity(store,kind,value):
         if refs:item['request_refs']=refs
         return item
     refs={'messages':[],'memories':[],'summary':None,'style':None}
-    if item.get('valid',True) and not item.get('archived'):
+    if (item.get('valid', True) or item.get('source_revised')) and not item.get('archived'):
         for message in item.get('messages',[]):
             entry={k:v for k,v in message.items() if k!='content'}
             entry.update(reference(store,message.get('content',''),'message',message.get('id')))

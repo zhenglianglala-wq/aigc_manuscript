@@ -138,9 +138,11 @@ class Store:
                 from backend.content_store import decode_entity
                 return decode_entity(self,kind,json.loads(row[0]))
         if required:raise DomainError('NOT_FOUND',f'{kind} 不存在',404)
-    def list(self,kind,project_id=None):
+    def list(self,kind,project_id=None,*,decode=True):
         with self.lock:
             rows=self.conn.execute('SELECT value FROM entities WHERE kind=?'+(' AND project_id=?' if project_id is not None else '')+' ORDER BY rowid',(kind,project_id) if project_id is not None else (kind,)).fetchall()
+            if not decode:
+                return [json.loads(row[0]) for row in rows]
             from backend.content_store import decode_entity
             return [decode_entity(self,kind,json.loads(x[0])) for x in rows]
 

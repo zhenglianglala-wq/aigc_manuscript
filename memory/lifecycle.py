@@ -175,6 +175,7 @@ def invalidate(store,message_ids=(),memory_ids=()):
                 store.put('excluded_source',{'id':m['id'],'reason':'derived_context_invalidated'})
     for snap in snapshots:
         if snap['id'] in affected:
+            snap.pop('source_revised', None)
             snap.update(valid=False,messages=[],memories=[],summary={'text':'','source_message_ids':[],'method':'invalidated'},invalidated_at=now())
             store.put('context',snap)
     for run in runs:

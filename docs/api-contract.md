@@ -17,7 +17,7 @@ GET `/projects/{id}/checks`: `{issues:[],valid:true}`. GET exports `?format=json
 ## Conversation and memory
 GET/POST `/projects/{id}/conversations`; POST `{title:"讨论"}`. Returns `{id,project_id,title,created_at}`. GET `/conversations/{id}/messages` array `{id,conversation_id,project_id,role,content,references:[],created_at,run_id}`.
 POST messages `{content:"...",idempotency_key:"unique",references:[{type:"beat",id:"0"}],intent:"chat"|"rewrite",start_second:0,end_second:5,approval_id:null}` -> Run; user message stored immediately. Rewrite intent produces candidate; chat only reply. References types `beat`, `shot`, `revision`, `message` checked against project. DELETE message/conversation invalidates dependent context and memory sources.
-GET `/runs/{id}/context`: `{id,project_id,revision,message_ids:[],memory_ids:[],reference_ids:[],summary:{text,source_message_ids:[],method:"extractive"},messages:[],memories:[],valid:true}`. Deleted sources redact affected snapshot content. Historical metadata stays auditable.
+GET `/runs/{id}/context`: `{id,project_id,revision,message_ids:[],memory_ids:[],reference_ids:[],summary:{text,source_message_ids:[],method:"extractive"},messages:[],memories:[],valid:true}`. Message edits and deletions retain attributable excerpts in affected snapshots. These snapshots return `source_revised:true` and `valid:false`, with the original dependency IDs preserved for audit.
 GET memories `?project_id=ID` gives project plus user scope; no project parameter gives user scope only. POST `{scope:"project"|"user",project_id:ID|null,content:"...",source_message_ids:[],source_revision:N|null}` creates candidate. PATCH `{content?:string,status?:"inactive",expected_version:N}` edits into candidate, requiring reconfirmation. POST `/{id}/confirm` `{expected_version:N}`. DELETE removes body, tombstones source messages, invalidates contexts. Shape `{id,scope,project_id,content,status,version,source_message_ids,source_revision,created_at,updated_at}`.
 
 ## Settings, approvals, metadata
@@ -55,6 +55,6 @@ POST `/api/memories/evolutions/{id}/apply`：旧记忆转 inactive 并写 `super
 
 ## 存储与参考素材接口（schema2）
 
-消息编辑 `PATCH /api/messages/{id}` 使用 `{base_version,content}`，冲突409；`GET /api/conversations/{id}/summary`返回增量摘要版本/来源。`GET /api/storage`和`POST /api/storage/maintenance?reclaim=true`负责统计与维护。参考素材CRUD、标准分析run及项目选用完整契约见 [存储和参考素材设计](storage-and-references.md)。SQLite持久化仅保留正文版本引用，读取API仍重建原有正文结构；schema1备份可迁移。
+消息编辑 `PATCH /api/messages/{id}` 使用 `{base_version,content}`，冲突409。编辑或删除消息后，历史摘要和回复按来源修订。修订后的回复标注 `source_repair.method` 及保留片段的来源 ID。保留部分正文的关联记忆需重新确认。`GET /api/conversations/{id}/summary`返回增量摘要版本/来源。`GET /api/storage`和`POST /api/storage/maintenance?reclaim=true`负责统计与维护。参考素材CRUD、标准分析run及项目选用完整契约见 [存储和参考素材设计](storage-and-references.md)。SQLite持久化仅保留正文版本引用，读取API仍重建原有正文结构；schema1备份可迁移。
 
 Memory新增priority/pinned/required/conflict_key/overrides_memory_ids；确认请求新增confirm_negative_override，服务端冻结目标版本与授权状态。409 MEMORY_BUDGET_EXCEEDED/MEMORY_CONFLICT/RETRIEVAL_STALE不会创建新任务或丢弃输入。GET /api/memories/semantic/status与POST /api/memories/semantic/reindex用于本地索引状态与重建；context包含memory_resolution、semantic分数和overridden_memory_ids。生产数据库与备份见[PostgreSQL运行手册](postgresql-operations.md)。
