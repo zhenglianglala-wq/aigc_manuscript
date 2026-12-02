@@ -47,6 +47,9 @@ class Store:
         else:self.conn.execute(f'PRAGMA max_page_count={self.max_pages}')
         self.conn.execute('CREATE TABLE IF NOT EXISTS entities (kind TEXT NOT NULL,id TEXT NOT NULL,project_id TEXT,value TEXT NOT NULL,PRIMARY KEY(kind,id))')
         self.conn.execute('CREATE INDEX IF NOT EXISTS by_project ON entities(kind,project_id)')
+        self.conn.execute("CREATE INDEX IF NOT EXISTS by_conversation ON entities(project_id,json_extract(value,'$.conversation_id')) WHERE kind='message'")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS run_key ON entities(project_id,json_extract(value,'$.idempotency_key'),COALESCE(json_extract(value,'$.conversation_id'),'')) WHERE kind='run'")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS run_status ON entities(json_extract(value,'$.status')) WHERE kind='run'")
         self.conn.commit()
         with self.tx():
             if not self.get('profile','owner',False):
@@ -140,11 +143,53 @@ class Store:
             rows=self.conn.execute('SELECT value FROM entities WHERE kind=?'+(' AND project_id=?' if project_id is not None else '')+' ORDER BY rowid',(kind,project_id) if project_id is not None else (kind,)).fetchall()
             from backend.content_store import decode_entity
             return [decode_entity(self,kind,json.loads(x[0])) for x in rows]
+
+    def _json_text(self, field):
+        return f"json_extract(value,'$.{field}')"
+
+    def find_project_run(self, project_id, key, conversation_id=None):
+        from backend.content_store import decode_entity
+        conversation = self._json_text('conversation_id')
+        request_key = self._json_text('idempotency_key')
+        with self.lock:
+            row = self.conn.execute(
+                f"SELECT value FROM entities WHERE kind='run' AND project_id=? AND {request_key}=? "
+                f"AND COALESCE({conversation},'')=? ORDER BY rowid LIMIT 1",
+                (project_id, key, conversation_id or ''),
+            ).fetchone()
+            return decode_entity(self, 'run', json.loads(row[0])) if row else None
+
+    def active_runs(self):
+        from backend.content_store import decode_entity
+        status = self._json_text('status')
+        with self.lock:
+            rows = self.conn.execute(
+                f"SELECT value FROM entities WHERE kind='run' AND {status} IN ('queued','running','validating')"
+            ).fetchall()
+            return [decode_entity(self, 'run', json.loads(row[0])) for row in rows]
+
+    def conversation_activity(self, project_id, conversation_id):
+        conversation = self._json_text('conversation_id')
+        created = self._json_text('created_at')
+        status = self._json_text('status')
+        params = (project_id, conversation_id)
+        with self.lock:
+            count, last = self.conn.execute(
+                f"SELECT COUNT(*),MAX({created}) FROM entities WHERE kind='message' AND project_id=? AND {conversation}=?",
+                params,
+            ).fetchone()
+            active = self.conn.execute(
+                f"SELECT COUNT(*) FROM entities WHERE kind='run' AND project_id=? AND {conversation}=? "
+                f"AND {status} IN ('queued','running','validating')",
+                params,
+            ).fetchone()[0]
+        return count, last, active
     def put(self,kind,value):
         from backend.content_store import encode_entity
         source=value
         value=encode_entity(self,kind,value)
-        self.conn.execute('INSERT INTO entities(kind,id,project_id,value) VALUES(?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET project_id=excluded.project_id,value=excluded.value',(kind,str(value['id']),None if kind=='workspace_state' else value.get('project_id'),dumps(value)))
+        project_id = None if kind == 'workspace_state' else value.get('project_id')
+        self._put_encoded(kind, str(value['id']), project_id, dumps(value))
         if kind=='message':
             from context.summaries import message_changed
             message_changed(self,source)
@@ -154,6 +199,13 @@ class Store:
         elif kind=='memory':
             if hasattr(self,'delete_embedding'):self.delete_embedding(source['id'])
             else:self.delete('memory_embedding',source['id'])
+
+    def _put_encoded(self, kind, identifier, project_id, value):
+        self.conn.execute(
+            'INSERT INTO entities(kind,id,project_id,value) VALUES(?,?,?,?) '
+            'ON CONFLICT(kind,id) DO UPDATE SET project_id=excluded.project_id,value=excluded.value',
+            (kind, identifier, project_id, value),
+        )
     def delete(self,kind,id):
         message=self.get(kind,id,False) if kind=='message' else None
         self.conn.execute('DELETE FROM entities WHERE kind=? AND id=?',(kind,str(id)))

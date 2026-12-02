@@ -88,3 +88,94 @@ def test_valid_maximum_brief_and_message_fit_embedding_input(monkeypatch,tmp_pat
  result=asyncio.run(embeddings.embed_text('简'*6000+' '+'话'*6000,config=config,query=True))
  assert result['dimension']==2
  with pytest.raises(DomainError):asyncio.run(embeddings.embed_text('x'*16001,config=config,query=True))
+
+
+def test_retrieval_rejects_episode_confirmed_during_query(store, monkeypatch):
+    memory(store, 'one')
+
+    async def embed(text, *, config, query):
+        if query:
+            memory(store, 'newly-confirmed')
+        return {'vector': [1., 0.], 'dimension': 2, 'model': 'fastembed:BAAI/bge-small-zh-v1.5'}
+
+    monkeypatch.setattr(semantic, 'embed_text', embed)
+    with pytest.raises(DomainError) as raised:
+        asyncio.run(semantic.prepare_retrieval(store, 'p', '下雨的街头'))
+    assert raised.value.code == 'RETRIEVAL_STALE'
+
+
+def test_final_launch_rejects_different_episode_snapshot(store, monkeypatch):
+    memory(store, 'one')
+    monkeypatch.setattr(semantic, 'embed_text', fake_embedding)
+    _, metadata = asyncio.run(semantic.prepare_retrieval(store, 'p', '下雨的街头'))
+    memory(store, 'newly-confirmed')
+    with store.tx(), pytest.raises(DomainError) as raised:
+        semantic.assert_retrieval_current(store, 'p', metadata)
+    assert raised.value.code == 'RETRIEVAL_STALE'
+
+
+def mock_ollama(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv('EMBEDDING_MODE', 'ollama')
+    monkeypatch.setenv('EMBEDDING_MODEL', 'test-model')
+    state = {'digest': 'a' * 64, 'remote': False, 'embed_calls': []}
+    original_client = httpx.AsyncClient
+
+    def respond(request):
+        import json
+        if request.url.path == '/api/tags':
+            model = {'model': 'test-model:latest', 'digest': state['digest']}
+            if state['remote']:
+                model.update(remote_model='provider-model', remote_host='https://ollama.com')
+            return httpx.Response(200, json={'models': [model]})
+        assert request.url.path == '/api/embed'
+        value = json.loads(request.content)['input']
+        state['embed_calls'].append(value)
+        if value == '下雨的街头':
+            vector = [1., 0.]
+        elif state['digest'] == 'a' * 64:
+            vector = [1., 0.] if value == '旧关联' else [0., 1.]
+        else:
+            vector = [1., 0.] if value == '新关联' else [0., 1.]
+        if state.get('change_during_embed'):
+            state['digest'] = 'b' * 64
+        return httpx.Response(200, json={'embeddings': [vector]})
+
+    monkeypatch.setattr(embeddings.httpx, 'AsyncClient',
+                        lambda **kw: original_client(transport=httpx.MockTransport(respond), **kw))
+    return state
+
+
+def test_ollama_tag_update_does_not_reuse_old_vectors_or_cached_query(store, monkeypatch):
+    backend = mock_ollama(monkeypatch)
+    memory(store, 'old', content='旧关联')
+    memory(store, 'new', content='新关联')
+    first, before = asyncio.run(semantic.prepare_retrieval(store, 'p', '下雨的街头'))
+    assert [row['id'] for row in first] == ['old']
+    backend['digest'] = 'b' * 64
+    second, after = asyncio.run(semantic.prepare_retrieval(store, 'p', '下雨的街头'))
+    assert [row['id'] for row in second] == ['new']
+    assert before['model'] != after['model']
+    assert backend['embed_calls'].count('下雨的街头') == 2
+
+
+def test_ollama_cloud_proxy_is_rejected_before_sending_episode_text(store, monkeypatch):
+    backend = mock_ollama(monkeypatch)
+    backend['remote'] = True
+    memory(store, 'one', content='本地私有创作记录')
+    with pytest.raises(DomainError) as raised:
+        asyncio.run(semantic.prepare_retrieval(store, 'p', '下雨的街头'))
+    assert raised.value.code == 'SEMANTIC_UNAVAILABLE'
+    assert backend['embed_calls'] == []
+    assert store.list('memory_embedding') == []
+
+
+def test_ollama_model_change_during_embed_does_not_publish_vector(store, monkeypatch):
+    backend = mock_ollama(monkeypatch)
+    backend['change_during_embed'] = True
+    memory(store, 'one', content='旧关联')
+    with pytest.raises(DomainError) as raised:
+        asyncio.run(semantic.prepare_retrieval(store, 'p', '另一条查询'))
+    assert raised.value.code == 'SEMANTIC_UNAVAILABLE'
+    assert store.list('memory_embedding') == []

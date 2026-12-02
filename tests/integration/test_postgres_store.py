@@ -190,3 +190,32 @@ def test_runtime_connection_loss_stops_old_scheduler_writes(pg):
         assert caught.value.code=='RUNTIME_LOCK_LOST'
         assert peer.get('counter','must-not-write',False) is None
     finally:peer.close()
+
+
+def test_runtime_owner_loss_during_transaction_rolls_back(pg):
+    pg.acquire_runtime()
+    owner_pid = pg._runtime_connection.info.backend_pid
+    with psycopg.connect(URL, autocommit=True) as admin:
+        with pytest.raises(DomainError) as failure:
+            with pg.tx():
+                pg.put('probe', {'id': 'uncommitted'})
+                assert admin.execute('SELECT pg_terminate_backend(%s, 5000)', (owner_pid,)).fetchone()[0]
+    assert failure.value.code == 'RUNTIME_LOCK_LOST'
+    assert pg.get('probe', 'uncommitted', False) is None
+
+
+def test_batch_updates_do_not_rescan_database_for_each_entity(pg, monkeypatch):
+    original = pg._live_bytes
+    calls = 0
+
+    def measured():
+        nonlocal calls
+        calls += 1
+        return original()
+
+    monkeypatch.setattr(pg, '_live_bytes', measured)
+    with pg.tx():
+        for index in range(30):
+            pg.put('probe', {'id': str(index), 'value': '写入测试' * 100})
+    assert len(pg.list('probe')) == 30
+    assert calls <= 4

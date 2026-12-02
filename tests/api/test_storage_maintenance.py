@@ -72,3 +72,69 @@ def test_manual_backup_is_not_rotated_or_removed_as_orphan(client):
     response=client.post('/api/storage/maintenance')
     assert response.status_code==200,response.text
     assert manual.read_bytes()==b'user-managed-file'
+
+
+def test_new_conversation_does_not_hydrate_project_history(client, monkeypatch):
+    p = project(client)
+    earlier = conversation(client, p)
+    chat(client, earlier, 'Earlier session')
+    store = client.app.state.store
+    real_list = store.list
+
+    def guard(kind, *args, **kwargs):
+        if kind == 'message':
+            raise AssertionError('Opening a session must not hydrate project message history')
+        return real_list(kind, *args, **kwargs)
+
+    monkeypatch.setattr(store, 'list', guard)
+    current = conversation(client, p)
+    response = client.get(f"/api/conversations/{current['id']}/summary")
+    assert response.status_code == 200
+    assert response.json()['source_message_ids'] == []
+
+
+def test_download_completes_when_rotation_unlinks_open_backup(client):
+    initial = client.post('/api/backups').json()
+    archive_id = initial['id']
+    store = client.app.state.store
+    path = store.path / 'backups' / initial['filename']
+    original_contents = path.read_bytes()
+    download = next(route.endpoint for route in client.app.routes if route.name == 'backup_download')
+
+    @client.app.get('/_simulate_backup_rotation')
+    def rotate_during_download():
+        response = download(archive_id)
+        path.unlink()
+        return response
+
+    received = client.get('/_simulate_backup_rotation')
+    assert received.status_code == 200
+    assert received.content == original_contents
+    assert client.get(f'/api/backups/{archive_id}/download').status_code == 404
+
+
+def test_backup_retirement_retries_failed_file_removal(client, monkeypatch):
+    from pathlib import Path
+
+    archive = client.post('/api/backups').json()
+    store = client.app.state.store
+    path = store.path / 'backups' / archive['filename']
+    with store.tx():
+        archive['created_at'] = '2025-01-01T00:00:00+00:00'
+        store.put('backup', archive)
+
+    original_unlink = Path.unlink
+
+    def simulate_failure(candidate, *args, **kwargs):
+        if candidate == path:
+            raise PermissionError('temporarily inaccessible')
+        return original_unlink(candidate, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'unlink', simulate_failure)
+        assert client.post('/api/storage/maintenance').status_code == 200
+        assert path.exists()
+        assert client.get(f"/api/backups/{archive['id']}/download").status_code == 404
+    assert client.post('/api/storage/maintenance').status_code == 200
+    assert not path.exists()
+    assert store.get('backup', archive['id'], False) is None

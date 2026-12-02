@@ -145,3 +145,5 @@ PLAYWRIGHT_BROWSERS_PATH=/private/tmp/aigc-playwright node tests/e2e/layout.cjs
 - 人物一致性边界未改变：本项目保存人物文字设定，通用视频Prompt重复相关描述；当前照片接口没有参考人像/固定seed，且本项目不直接生成视频或3D人物。实际人物身份、脸型和服装跨次生成的一致性未验收。
 
 2026-12-01：存储去重与维护、增量摘要、照片/视频参考、PostgreSQL+pgvector、中文语义检索和记忆项目例外完成；完整命令、结果、失败归因和运行边界见 [本批验收](validation-20261201.md)。
+
+2026-12-02 的 PostgreSQL 长跑、备份恢复、episode 和记忆冲突故障注入，见[复审记录](validation-20261202.md)。

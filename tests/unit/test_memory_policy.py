@@ -201,3 +201,40 @@ def test_project_preference_can_request_separate_confirmed_negative_exception(me
     assert [m['id'] for m in selected] == ['project']
     assert selected[0]['negative_override_confirmed'] is True
     assert metadata['overridden_memory_ids'] == ['negative']
+
+
+def test_extraction_does_not_persist_candidate_from_rewritten_source(memory_store):
+    from memory.lifecycle import extract_candidates
+
+    source = {'id': 'm', 'role': 'user', 'content': '喜欢红色', 'project_id': 'p', 'version': 1}
+    suggestion = {'content': '喜欢红色', 'memory_type': 'preference', 'keywords': [], 'source_message_ids': ['m']}
+    with memory_store.tx():
+        memory_store.put('message', {**source, 'content': '喜欢蓝色', 'version': 2})
+        created, skipped = extract_candidates(memory_store, project(), [source], 'project', [suggestion])
+    assert created == []
+    assert skipped == [{'reason': 'source_invalidated', 'cited_sources': 1}]
+
+
+def test_cross_authority_evolution_does_not_retire_redline(memory_store):
+    from memory.lifecycle import confirmed_conflicts, create_evolution_proposals
+
+    with memory_store.tx():
+        negative = put_memory(memory_store, 'never-red', '不要用红色', memory_type='negative')
+        preference = put_memory(memory_store, 'red', '用红色')
+        assert confirmed_conflicts(memory_store, preference) == []
+        created, _ = create_evolution_proposals(memory_store, preference, [(negative, '矛盾')], 'model')
+    assert created == []
+
+
+def test_edited_evolution_pair_can_get_new_proposal(memory_store):
+    from memory.lifecycle import create_evolution_proposals
+
+    with memory_store.tx():
+        old = put_memory(memory_store, 'old', '喜欢红色')
+        new = put_memory(memory_store, 'new', '喜欢蓝色')
+        original, _ = create_evolution_proposals(memory_store, new, [(old, '更新')], 'model')
+        new.update(content='喜欢绿色', version=2)
+        memory_store.put('memory', new)
+        current, _ = create_evolution_proposals(memory_store, new, [(old, '再次更新')], 'model')
+    assert len(current) == 1 and current[0]['new_version'] == 2
+    assert memory_store.get('evolution', original[0]['id'])['status'] == 'dismissed'

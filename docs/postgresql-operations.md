@@ -21,7 +21,16 @@
 
 ## 备份与恢复
 
-设置页的便携备份仍包含schema2实体、生成图片和参考帧，可校验后导入空PostgreSQL目标；派生语义索引可从已确认原文重建。模型缓存和密钥不进入便携备份。
+设置页的便携备份仍包含schema2实体、生成图片和参考帧，可直接校验并恢复到空 PostgreSQL 目标；派生语义索引可从已确认原文重建。模型缓存和密钥不进入便携备份。
+
+便携 ZIP 可以独立恢复数据库和媒体。使用新的媒体目录，停止对应 schema 的工作台实例后执行：
+
+```sh
+.venv/bin/python scripts/migrate_postgres.py --source /path/to/workspace.zip --data-dir /path/to/recovered-data
+.venv/bin/python scripts/migrate_postgres.py --source /path/to/workspace.zip --data-dir /path/to/recovered-data --confirm
+```
+
+预检核对归档和目标。正式恢复先安装媒体，再提交数据库。若在两步之间中断，重试会复用校验一致的媒体文件。遇到同名且内容不同的文件会停止并保留原文件。
 
 数据库原生备份保留pgvector数据，使用PG17的pg_dump/pg_restore：
 
@@ -32,7 +41,7 @@
 .venv/bin/python scripts/postgres_backup.py restore data/database.dump --container aigc-script-studio-postgres-1 --confirm
 ```
 
-原生归档带SHA256/计数/hash清单，不含本地媒体；媒体用便携ZIP单独备份。恢复仅允许空目标、取得runtime锁、单事务导入，验证失败清空本次导入而不覆盖已有数据。请先在独立实例验证恢复；不要在运行中的工作区替换数据库。
+原生归档带SHA256/计数/hash清单，不含本地媒体；媒体用便携ZIP单独备份。恢复要求空目标并取得调度锁。导入及验证都在同一事务内，失败回滚。可用 `--schema` 恢复到另一空 schema 作演练。请先在独立实例验证恢复；不要在运行中的工作区替换数据库。
 
 PG配额监控本schema活记录及实际关系分配空间，媒体和受管理备份另计。事务回滚不保证物理关系文件缩小；VACUUM/ANALYZE使死元组可复用。宿主PG WAL、Docker volume和历史原生备份仍需管理员设置磁盘配额/监控，界面不会把逻辑配额冒充宿主物理磁盘硬限。
 

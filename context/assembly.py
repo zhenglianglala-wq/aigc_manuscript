@@ -27,7 +27,30 @@ def render_memory_block(memories,has_context=True):
     return ('【关于用户的长期记忆（均来自本人确认；未提及的内容不要编造，记忆中没有的信息明确回答“没有记录”）】\n'
         +'\n'.join(lines)+'\n【记忆结束。与以上记忆冲突的历史信息以记忆为准。项目偏好用于当前项目的具体设定；只有同一冲突键的偏好或明确引用的用户记忆可按所列依据作为项目例外。未明确覆盖的用户偏好仍有效；回避项必须遵守，只有列明且用户单独确认的回避项例外有效。】')
 
-def assemble(store,project,conversation_id=None,references=None,focus='',episode_selection=None,episode_metadata=None):
+def assemble_conversation_history(store, project_id, conversation_id):
+    if conversation_id is None:
+        return [], {'text': '', 'source_message_ids': [], 'method': 'incremental-extractive'}
+
+    from backend.content_store import decode_entity
+    from context.summaries import render_summary
+
+    rows = store.recent_summary_messages(conversation_id, project_id, limit=32)
+    messages = [decode_entity(store, 'message', row) for row in rows]
+    recent = []
+    budget = 12000
+    for message in reversed(messages[-12:]):
+        content = message['content'][:min(4000, budget)]
+        if not content:
+            break
+        recent.append({'id': message['id'], 'role': message['role'], 'content': content})
+        budget -= len(content)
+    recent.reverse()
+    recent_ids = {message['id'] for message in recent}
+    older = [message for message in messages if message['id'] not in recent_ids][-20:]
+    return recent, render_summary(store, conversation_id, older)
+
+
+def assemble(store,project,conversation_id=None,references=None,focus='',episode_selection=None,episode_metadata=None,*,instruction=''):
     policy='project_memory'  # Project-only workflows retain explicit project context.
     if conversation_id:
         c=store.get('conversation',conversation_id)
@@ -37,22 +60,9 @@ def assemble(store,project,conversation_id=None,references=None,focus='',episode
         if ref.get('type')=='message':
             m=store.get('message',ref['id'],False)
             if not m or not conversation_id or m['project_id']!=project['id'] or m['conversation_id']!=conversation_id:raise DomainError('INVALID_REFERENCE','消息引用必须属于当前会话',422)
-    messages=[m for m in store.list('message',project['id']) if m.get('conversation_id')==conversation_id] if conversation_id else []
-    excluded={x['id'] for x in store.list('excluded_source')}
-    messages=[m for m in messages if m['id'] not in excluded]
-    # Source-aware deterministic context budget. No model-generated summaries.
-    recent=[];budget=12000
-    for m in reversed(messages[-12:]):
-        content=m['content'][:min(4000,budget)]
-        if not content:break
-        recent.append({'id':m['id'],'role':m['role'],'content':content});budget-=len(content)
-    recent.reverse();ids={m['id'] for m in recent};older=[m for m in messages if m['id'] not in ids][-20:]
-    if conversation_id:
-        from context.summaries import render_summary
-        summary=render_summary(store,conversation_id,older)
-    else:summary={'text':'','source_message_ids':[],'method':'incremental-extractive'}
+    recent, summary = assemble_conversation_history(store, project['id'], conversation_id)
     if policy=='project_memory':
-        selected,previous_ids,resolution=select_memories(store,project,focus,episode_selection,episode_metadata)
+        selected,previous_ids,resolution=select_memories(store,project,focus,episode_selection,episode_metadata,instruction=instruction)
     else:
         selected=[];previous_ids=[]
         resolution={'budget':6000,'selected_characters':0,'required_characters':0,'overridden_memory_ids':[],

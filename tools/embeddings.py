@@ -6,6 +6,7 @@ import importlib.util
 import ipaddress
 import math
 import os
+import re
 import shutil
 from pathlib import Path
 import threading
@@ -46,6 +47,54 @@ def configured(store=None):
  base=local_url(os.environ.get('EMBEDDING_BASE_URL') or 'http://127.0.0.1:11434') if provider=='ollama' else None
  root=Path(store.path if store is not None else os.environ.get('DATA_DIR') or Path(__file__).resolve().parents[1]/'data')
  return {'provider':provider,'model':model,'base_url':base,'cache_dir':str(root/'embedding-models')}
+
+
+def model_identity(config):
+ identity=f"{config['provider']}:{config['model']}"
+ return f"{identity}@{config['digest']}" if config.get('digest') else identity
+
+
+def _provider_key(config):
+ return model_identity(config),config.get('base_url')
+
+
+def _ollama_name(name):
+ name=name.removeprefix('registry.ollama.ai/').removeprefix('library/')
+ return name if ':' in name.rsplit('/',1)[-1] else name+':latest'
+
+
+async def _ollama_digest(client,config):
+ name=_ollama_name(config['model'])
+ tag=name.rsplit(':',1)[-1].lower()
+ if tag=='cloud' or tag.endswith('-cloud'):
+  raise unavailable('Ollama 云模型不能用于本地创作记忆')
+ try:
+  response=await client.get(local_url(config['base_url'])+'/api/tags')
+  response.raise_for_status()
+  models=response.json()['models']
+  matches=[entry for entry in models if isinstance(entry,dict) and
+           isinstance(entry.get('model') or entry.get('name'),str) and
+           _ollama_name(entry.get('model') or entry['name'])==name]
+ except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+  raise unavailable('无法验证本机 Ollama 模型，请确认服务已启动') from exc
+ if len(matches)!=1:
+  raise unavailable('本机 Ollama 中没有唯一匹配的已安装模型')
+ model=matches[0]
+ if model.get('remote_host') or model.get('remote_model'):
+  raise unavailable('Ollama 云模型不能用于本地创作记忆')
+ digest=model.get('digest')
+ if not isinstance(digest,str) or not re.fullmatch(r'(?:sha256:)?[0-9a-fA-F]{64}',digest):
+  raise unavailable('本机 Ollama 未返回有效的模型内容摘要')
+ return digest.removeprefix('sha256:').lower()
+
+
+async def resolve_model(config):
+ """Freeze the identity of a mutable Ollama tag before comparing vectors."""
+ if config['provider']!='ollama':
+  return config
+ async with httpx.AsyncClient(timeout=5,trust_env=False,follow_redirects=False) as client:
+  digest=await _ollama_digest(client,config)
+ return {**config,'digest':digest}
 
 
 def validate_vector(value):
@@ -111,10 +160,15 @@ async def _embed_provider(text,config,query):
  if config['provider']=='ollama':
   base=local_url(config['base_url'])
   async with httpx.AsyncClient(timeout=60,trust_env=False,follow_redirects=False) as client:
+   digest=await _ollama_digest(client,config)
+   if digest!=config.get('digest'):
+    raise unavailable('Ollama 模型版本已改变，请重试语义检索')
    response=await client.post(base+'/api/embed',json={'model':config['model'],'input':text,'truncate':False,'keep_alive':'5m'})
    if response.status_code!=200:raise unavailable('本地 Ollama 嵌入服务未就绪，请确认服务和模型已安装')
    vectors=response.json().get('embeddings')
    if not isinstance(vectors,list) or len(vectors)!=1:raise unavailable('本地嵌入服务返回格式无效')
+   if await _ollama_digest(client,config)!=digest:
+    raise unavailable('Ollama 模型在嵌入期间已改变，请重试语义检索')
    return vectors[0]
  raise unavailable('语义检索已显式停用')
 
@@ -125,7 +179,7 @@ async def embed_text(text,config=None,query=False):
  if not isinstance(text,str) or not text.strip():raise unavailable('语义检索需要非空文本')
  if len(text)>16000:raise unavailable('嵌入文本超过16000字符上限')
  digest=hashlib.sha256(text.encode()).hexdigest()
- key=(config['provider'],config['model'],config.get('base_url'),digest,bool(query))
+ key=(*_provider_key(config),digest,bool(query))
  if query:
   with _cache_lock:
    cached=_query_cache.get(key)
@@ -133,12 +187,13 @@ async def embed_text(text,config=None,query=False):
     _query_cache.move_to_end(key);return {**cached,'vector':cached['vector'][:],'cache_hit':True}
  try:
   vector=validate_vector(await _embed_provider(text,config,query))
- except DomainError as exc:_last_error=exc.message;raise
+ except DomainError as exc:_last_error=(_provider_key(config),exc.message);raise
  except Exception as exc:
-  _last_error='本地嵌入模型运行失败，请检查模型下载与本地服务'
-  raise unavailable(_last_error) from exc
- _last_error=None;_ready_provider=(config['provider'],config['model'],config.get('base_url'))
- result={'vector':vector,'model':config['provider']+':'+config['model'],'dimension':len(vector),'provider':config['provider'],'content_hash':digest,'resource':'local_cpu','paid':False,'cache_hit':False}
+  message='本地嵌入模型运行失败，请检查模型下载与本地服务'
+  _last_error=(_provider_key(config),message)
+  raise unavailable(message) from exc
+ _last_error=None;_ready_provider=_provider_key(config)
+ result={'vector':vector,'model':model_identity(config),'dimension':len(vector),'provider':config['provider'],'content_hash':digest,'resource':'local_cpu','paid':False,'cache_hit':False}
  if query:
   with _cache_lock:
    _query_cache[key]=result
@@ -147,6 +202,8 @@ async def embed_text(text,config=None,query=False):
 
 
 def provider_status(config):
- loaded=(config['provider'],config['model'],config.get('base_url'))==_ready_provider
+ key=_provider_key(config)
+ error=_last_error[1] if _last_error and _last_error[0]==key else None
+ loaded=key==_ready_provider and not error
  installed=importlib.util.find_spec('fastembed') is not None if config['provider']=='fastembed' else True
- return {'provider':config['provider'],'model':config['provider']+':'+config['model'],'enabled':config['provider']!='disabled','installed':installed,'loaded':loaded,'available':loaded,'status':'disabled' if config['provider']=='disabled' else 'ready' if loaded else 'not_loaded','cache_bytes':cache_bytes(config['cache_dir']),'cache_limit_bytes':MAX_CACHE_BYTES,'query_cache_entries':len(_query_cache),'query_cache_limit':128,'error':_last_error,'resource':'local_cpu','paid':False}
+ return {'provider':config['provider'],'model':model_identity(config),'enabled':config['provider']!='disabled','installed':installed,'loaded':loaded,'available':loaded,'status':'disabled' if config['provider']=='disabled' else 'ready' if loaded else 'not_loaded','cache_bytes':cache_bytes(config['cache_dir']),'cache_limit_bytes':MAX_CACHE_BYTES,'query_cache_entries':len(_query_cache),'query_cache_limit':128,'error':error,'resource':'local_cpu','paid':False}

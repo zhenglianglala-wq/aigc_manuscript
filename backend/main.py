@@ -7,22 +7,38 @@ from urllib.parse import urlparse
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from fastapi import FastAPI,Request
-from fastapi.responses import JSONResponse,Response,FileResponse
+from fastapi.responses import JSONResponse,Response,StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 from backend.store import DomainError,now,uid,dumps
 from backend.database import create_store
 from backend.schemas import *
-from context.assembly import assemble
-from memory.lifecycle import invalidate,erase_source_outputs,check_memory_limit,memory_bucket,type_of,confirmed_conflicts,create_evolution_proposals
+from context.assembly import assemble, assemble_conversation_history
+from memory.lifecycle import invalidate,erase_source_outputs,check_memory_limit,memory_bucket,type_of,confirmed_conflicts,create_evolution_proposals,evolution_compatible,invalidate_pending_policy_contexts
 from tools.compiler import compile_document,check_document,PROFILES
 from workflows.runner import execute
 from memory.resolution import validate_memory_policy
-from memory.semantic import prepare_retrieval,semantic_status,reindex_memories
+from memory.semantic import prepare_retrieval,assert_retrieval_current,read_semantic_status,reindex_memories
 from backend.storage import maintain,storage_stats,admit_run,check_data_capacity,request_matches,fingerprint,bind_capacity
 
 load_dotenv(Path(__file__).resolve().parents[1]/'.env',override=False)
+
+class BackupDownload(StreamingResponse):
+    def __init__(self, stream, filename):
+        self.stream = stream
+        super().__init__(
+            iter(lambda: stream.read(128 * 1024), b''),
+            media_type='application/zip' if filename.endswith('.zip') else 'application/vnd.sqlite3',
+            headers={'Content-Disposition': f'attachment; filename="{filename}"',
+                     'Content-Length': str(os.fstat(stream.fileno()).st_size)},
+        )
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.stream.close()
 
 def create_app(data_dir=None):
     store=create_store(data_dir or os.environ.get('DATA_DIR') or Path(__file__).resolve().parents[1]/'data')
@@ -109,7 +125,7 @@ def create_app(data_dir=None):
         if ap['calls_used']>=ap['max_calls']:raise DomainError('CALL_LIMIT','批准次数已用完',403)
         if (config['input_price_per_million'] is None or config['output_price_per_million'] is None) and not ap['accept_unknown_cost']:raise DomainError('UNKNOWN_COST','需明确接受未知费用',403)
     def launch(p,req,conversation_id=None,episode_selection=None,episode_metadata=None):
-        runkey=req['idempotency_key'];existing=next((r for r in store.list('run',p['id']) if r['idempotency_key']==runkey and r.get('conversation_id')==conversation_id),None)
+        runkey=req['idempotency_key'];existing=store.find_project_run(p['id'],runkey,conversation_id)
         if existing:
             if not request_matches(existing,req):raise DomainError('IDEMPOTENCY_CONFLICT','相同幂等键不能用于不同请求',409)
             return existing,None
@@ -121,7 +137,9 @@ def create_app(data_dir=None):
         if req['kind']=='memory_evolve' and not any(m['status']=='confirmed' and (m['scope']=='user' or m['project_id']==p['id']) for m in store.list('memory')):raise DomainError('MEMORY_EVOLVE_EMPTY','没有可分析的记忆，请先确认至少一条记忆',409)
         config=settings();preflight(p,req,config)
         focus=(p['brief'].get('description','')+' '+(req.get('instruction') or req.get('content') or '')).strip()
-        ctx=assemble(store,p,conversation_id,req.get('references'),focus=focus,episode_selection=episode_selection,episode_metadata=episode_metadata)
+        assert_retrieval_current(store, p['id'], episode_metadata)
+        content_instruction = req.get('instruction', '') if req['kind'] in ('expand', 'timeline', 'rewrite') else ''
+        ctx=assemble(store,p,conversation_id,req.get('references'),focus=focus,episode_selection=episode_selection,episode_metadata=episode_metadata,instruction=content_instruction)
         run={'id':uid(),'project_id':p['id'],'kind':req['kind'],'status':'queued','base_revision':req['base_revision'],'steps':[],'proposal_id':None,'result':None,'error':None,'usage':{'input_tokens':0 if config['mode']=='fixture' else None,'output_tokens':0 if config['mode']=='fixture' else None,'cost':0 if config['mode']=='fixture' else None,'cost_status':'fixture' if config['mode']=='fixture' else 'unknown'},'mode':config['mode'],'created_at':now(),'updated_at':now(),'request':req,'idempotency_key':runkey,'conversation_id':conversation_id,'context_id':ctx['id']}
         store.put('context',ctx);store.put('run',run)
         return run,config
@@ -207,9 +225,13 @@ def create_app(data_dir=None):
     @app.post('/api/projects/{project_id}/runs',status_code=202)
     async def run_create(project_id:str,body:RunRequest):
         p=store.project(project_id)
-        existing=next((r for r in store.list('run',project_id) if r['idempotency_key']==body.idempotency_key and not r.get('conversation_id')),None)
+        request = body.model_dump()
+        existing = store.find_project_run(project_id, body.idempotency_key)
+        if not existing:
+            store.match_version(p, body.base_revision)
+            preflight(p, request, settings())
         episodes,metadata=(None,None) if existing else await prepare_retrieval(store,project_id,p['brief'].get('description','')+' '+body.instruction)
-        with store.tx():run,config=launch(store.project(project_id),body.model_dump(),episode_selection=episodes,episode_metadata=metadata)
+        with store.tx():run,config=launch(store.project(project_id),request,episode_selection=episodes,episode_metadata=metadata)
         dispatch(run,config);return run
     @app.get('/api/projects/{project_id}/runs')
     def project_runs(project_id:str):store.project(project_id);return store.list('run',project_id)
@@ -261,11 +283,9 @@ def create_app(data_dir=None):
             return Response('\ufeff'+output.getvalue(),media_type='text/csv',headers=headers)
         raise DomainError('INVALID_FORMAT','仅支持 json/markdown/csv',422)
     def conversation_summary(c):
-        messages=[m for m in store.list('message',c['project_id']) if m['conversation_id']==c['id']]
-        last=max((m['created_at'] for m in messages),default=None)
-        active=sum(1 for r in store.list('run',c['project_id']) if r.get('conversation_id')==c['id'] and r['status'] in ('queued','running','validating'))
+        count,last,active=store.conversation_activity(c['project_id'],c['id'])
         # Never merge message bodies into conversation navigation metadata.
-        return {**c,'context_policy':c.get('context_policy','project_memory'),'legacy_context_policy':c.get('legacy_context_policy','context_policy' not in c),'message_count':len(messages),'last_message_at':last,'active_run_count':active,'updated_at':max(filter(None,[c.get('updated_at'),c['created_at'],last]))}
+        return {**c,'context_policy':c.get('context_policy','project_memory'),'legacy_context_policy':c.get('legacy_context_policy','context_policy' not in c),'message_count':count,'last_message_at':last,'active_run_count':active,'updated_at':max(filter(None,[c.get('updated_at'),c['created_at'],last]))}
     @app.get('/api/projects/{project_id}/conversations')
     def conversations(project_id:str):
         store.project(project_id)
@@ -288,11 +308,15 @@ def create_app(data_dir=None):
     async def message_send(conversation_id:str,body:MessageNew):
         c=store.get('conversation',conversation_id);p=store.project(c['project_id'])
         retrieval_revision=p['current_revision'];retrieval_policy=c.get('context_policy','project_memory')
-        existing=next((r for r in store.list('run',p['id']) if r.get('conversation_id')==conversation_id and r['idempotency_key']==body.idempotency_key),None)
+        existing=store.find_project_run(p['id'],body.idempotency_key,conversation_id)
+        refs=[x.model_dump() for x in body.references]
+        if not existing:
+            reference_check(p,refs,conversation_id)
+            preflight(p,{'kind':'rewrite' if body.intent=='rewrite' else 'chat','approval_id':body.approval_id},settings())
         episodes,metadata=(None,None) if existing or c.get('context_policy','project_memory')!='project_memory' else await prepare_retrieval(store,p['id'],p['brief'].get('description','')+' '+body.content)
         with store.tx():
-            c=store.get('conversation',conversation_id);p=store.project(c['project_id']);refs=[x.model_dump() for x in body.references];reference_check(p,refs,conversation_id)
-            existing=next((r for r in store.list('run',p['id']) if r.get('conversation_id')==conversation_id and r['idempotency_key']==body.idempotency_key),None)
+            c=store.get('conversation',conversation_id);p=store.project(c['project_id'])
+            existing=store.find_project_run(p['id'],body.idempotency_key,conversation_id)
             if existing:
                 matches=existing.get('message_fingerprint')==fingerprint(body.model_dump()) if existing.get('archived') else existing['request'].get('message_body')==body.model_dump()
                 if not matches:raise DomainError('IDEMPOTENCY_CONFLICT','相同幂等键对应不同消息',409)
@@ -300,23 +324,17 @@ def create_app(data_dir=None):
             if p['current_revision']!=retrieval_revision or c.get('context_policy','project_memory')!=retrieval_policy:raise DomainError('RETRIEVAL_STALE','项目版本或会话策略在语义准备期间已改变，请保留输入并重试',409,True)
             req={'kind':'rewrite' if body.intent=='rewrite' else 'chat','base_revision':p['current_revision'],'idempotency_key':body.idempotency_key,'content':body.content,'instruction':body.content,'references':refs,'approval_id':body.approval_id,'start_second':body.start_second,'end_second':body.end_second,'locked_fields':[],'message_body':body.model_dump()}
             if body.intent=='rewrite':range_check(p,req)
+            reference_check(p,refs,conversation_id)
             preflight(p,req,settings())
             message={'id':uid(),'project_id':p['id'],'conversation_id':conversation_id,'role':'user','content':body.content,'references':refs,'created_at':now(),'run_id':None};store.put('message',message)
             run,config=launch(p,req,conversation_id,episode_selection=episodes,episode_metadata=metadata);message['run_id']=run['id'];store.put('message',message);c['updated_at']=now();store.put('conversation',c)
         dispatch(run,config);return run
     @app.get('/api/conversations/{conversation_id}/summary')
     def conversation_summary_read(conversation_id:str):
-        from context.summaries import render_summary
         with store.tx():
             c=store.get('conversation',conversation_id)
-            excluded={x['id'] for x in store.list('excluded_source')}
-            messages=[m for m in store.list('message',c['project_id']) if m['conversation_id']==conversation_id and m['id'] not in excluded]
-            recent=[];budget=12000
-            for m in reversed(messages[-12:]):
-                content=m['content'][:min(4000,budget)]
-                if not content:break
-                recent.append(m['id']);budget-=len(content)
-            return render_summary(store,conversation_id,[m for m in messages if m['id'] not in set(recent)][-20:])
+            _, summary = assemble_conversation_history(store, c['project_id'], conversation_id)
+            return summary
     @app.patch('/api/messages/{message_id}')
     def message_edit(message_id:str,body:MessagePatch):
         with store.tx():
@@ -346,7 +364,7 @@ def create_app(data_dir=None):
             store.delete('conversation',conversation_id)
         return {'deleted':True,'derived_outputs_redacted':True,'retained_independent_artifacts':['applied_project_revisions','existing_backups']}
     @app.get('/api/memories/semantic/status')
-    def semantic_read():return semantic_status(store)
+    async def semantic_read():return await read_semantic_status(store)
     @app.post('/api/memories/semantic/reindex')
     async def semantic_reindex():return await reindex_memories(store)
     @app.get('/api/memories')
@@ -407,8 +425,11 @@ def create_app(data_dir=None):
             # count its already-reserved slot twice.
             check_memory_limit(store,memory_bucket(m),type_of(m),exclude_id=m['id'])
             check_memory_limit(store,memory_bucket(m),type_of(m),statuses=('confirmed',),exclude_id=m['id'])
+            was_confirmed = m['status'] == 'confirmed'
             m.update(validate_memory_policy(store,m,for_confirmation=True,confirm_negative_override=body.confirm_negative_override))
             m.update(status='confirmed',version=m['version']+1,updated_at=now());store.put('memory',m)
+            if not was_confirmed:
+                invalidate_pending_policy_contexts(store, m)
             # Local-rule supersession suspects become pending proposals; nothing retires automatically.
             create_evolution_proposals(store,m,confirmed_conflicts(store,m),'rule')
             return m
@@ -430,9 +451,11 @@ def create_app(data_dir=None):
     def evolution_apply(eid:str):
         with store.tx():
             e=store.get('evolution',eid)
+            if e.get('invalidation_reason') == 'memory_version_changed':
+                raise DomainError('EVOLUTION_STALE','相关记忆版本已变化，请重新分析',409)
             if e['status']!='pending':raise DomainError('EVOLUTION_DECIDED','该提案已处理',409)
             old=store.get('memory',e['memory_id'],False);new=store.get('memory',e['superseded_by'],False)
-            if not old or not new or old['status']!='confirmed' or new['status']!='confirmed' or memory_bucket(old)!=memory_bucket(new):raise DomainError('EVOLUTION_STALE','相关记忆状态已变化，无法应用该提案',409)
+            if not old or not new or old['status']!='confirmed' or new['status']!='confirmed' or not evolution_compatible(old,new):raise DomainError('EVOLUTION_STALE','相关记忆状态已变化，无法应用该提案',409)
             if type(e.get('old_version')) is not int or type(e.get('new_version')) is not int:raise DomainError('EVOLUTION_STALE','旧提案缺少版本依据，请忽略后重新分析',409)
             # Versions frozen at proposal time: later edits on either side void the proposal.
             if e.get('old_version') is not None and old['version']!=e['old_version']:raise DomainError('EVOLUTION_STALE','旧记忆在提案后已被修改，请重新分析',409)
@@ -506,7 +529,20 @@ def create_app(data_dir=None):
         return meta
     @app.get('/api/backups/{backup_id}/download')
     def backup_download(backup_id:str):
-        b=store.get('backup',backup_id);return FileResponse(store.path/'backups'/b['filename'],media_type='application/zip' if b['filename'].endswith('.zip') else 'application/vnd.sqlite3',filename=b['filename'])
+        with store.lock:
+            backup = store.get('backup', backup_id)
+            filename = backup['filename']
+            if (backup.get('retired') or filename not in (f'{backup_id}.zip', f'{backup_id}.sqlite3')
+                    or Path(filename).name != filename):
+                raise DomainError('NOT_FOUND', '备份文件不存在', 404)
+            path = store.path / 'backups' / filename
+            if path.is_symlink():
+                raise DomainError('NOT_FOUND', '备份文件不存在', 404)
+            try:
+                stream = path.open('rb')
+            except FileNotFoundError:
+                raise DomainError('NOT_FOUND', '备份文件不存在', 404) from None
+            return BackupDownload(stream, filename)
     from backend.workspace_state import register_workspace_routes
     register_workspace_routes(app,store)
     from backend.photo_api import register_photo_routes

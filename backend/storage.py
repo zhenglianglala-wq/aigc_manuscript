@@ -78,7 +78,7 @@ def bind_capacity(store):
 
 def admit_run(store):
     """Call under the launch transaction, after idempotency lookup."""
-    active=[r for r in store.list('run') if r['status'] in ACTIVE]
+    active=store.active_runs()
     if len(active)>=4:raise DomainError('RUN_LIMIT','已有4个任务执行中，请等待完成后再提交',429,True)
     store.check_capacity((len(active)+1)*2*MiB)
     # Reserve output headroom for every admitted job, including a 20 MiB image.
@@ -100,7 +100,7 @@ def _expired(record,cutoff):
 
 def maintain(store,policy=None,reclaim=False):
     policy=policy or StoragePolicy.configured();stamp=datetime.now(timezone.utc)
-    cutoff=stamp-timedelta(days=policy.context_days);paths=[];changed={'contexts':0,'runs':0,'backups':0,'orphan_files':0}
+    cutoff=stamp-timedelta(days=policy.context_days);retired=[];changed={'contexts':0,'runs':0,'backups':0,'orphan_files':0}
     with store.lock:
         with store.tx():
             runs=store.list('run');active={r['context_id'] for r in runs if r['status'] in ACTIVE and r.get('context_id')}
@@ -131,11 +131,17 @@ def maintain(store,policy=None,reclaim=False):
                 if r.get('error'):r['error']['message']='历史任务正文已按保留策略清理'
                 store.put('run',r);changed['runs']+=1
             backups=sorted(store.list('backup'),key=lambda b:(b.get('created_at',''),b['id']),reverse=True)
-            for index,b in enumerate(backups):
-                if index<policy.backup_count and not _expired(b,stamp-timedelta(days=policy.backup_days)):continue
-                filename=b.get('filename','')
-                if filename and Path(filename).name==filename:paths.append(store.path/'backups'/filename)
-                store.delete('backup',b['id']);changed['backups']+=1
+            kept = 0
+            for backup in backups:
+                if backup.get('retired'):
+                    retired.append(backup)
+                elif kept < policy.backup_count and not _expired(backup, stamp - timedelta(days=policy.backup_days)):
+                    kept += 1
+                else:
+                    backup['retired'] = True
+                    store.put('backup', backup)
+                    retired.append(backup)
+                    changed['backups'] += 1
             # Removing bodies must never remove the provenance used by invalidate().
             can_record=not hasattr(store,'capacity_limit') or managed_bytes(store)<store.capacity_limit()
             if can_record:
@@ -143,7 +149,21 @@ def maintain(store,policy=None,reclaim=False):
             from backend.content_store import collect_content
             changed['content_versions']=collect_content(store)
         # Only after commit, and while holding the same lock as asset/backup writers.
-        for p in paths:p.unlink(missing_ok=True)
+        cleared = []
+        for backup in retired:
+            filename = backup.get('filename', '')
+            identifier = backup['id']
+            if filename in (f'{identifier}.zip', f'{identifier}.sqlite3') and Path(filename).name == filename:
+                try:
+                    (store.path/'backups'/filename).unlink(missing_ok=True)
+                except OSError:
+                    logger.warning('Retired backup file could not be removed; maintenance will retry')
+                    continue
+            cleared.append(identifier)
+        if cleared:
+            with store.tx():
+                for identifier in cleared:
+                    store.delete('backup', identifier)
         live_assets={a['filename'] for a in store.list('photo_asset')}
         recoverable={r['id'] for r in runs if not r.get('archived') and r['status'] in ACTIVE|{'failed','interrupted'} and r.get('kind')=='photo_image'}
         # A recovery may still be downloading an original terminal run's receipt.

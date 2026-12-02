@@ -111,6 +111,8 @@ class PostgresStore(Store):
             connection.execute("CREATE TABLE IF NOT EXISTS entities (seq bigserial UNIQUE NOT NULL, kind text NOT NULL, id text NOT NULL, project_id text, value text NOT NULL CHECK ((value::jsonb->>'id')=id), PRIMARY KEY(kind,id))")
             connection.execute('CREATE INDEX IF NOT EXISTS by_project ON entities(kind,project_id)')
             connection.execute("CREATE INDEX IF NOT EXISTS by_conversation ON entities(project_id,(value::jsonb->>'conversation_id'),seq) WHERE kind='message'")
+            connection.execute("CREATE INDEX IF NOT EXISTS run_key ON entities(project_id,(value::jsonb->>'idempotency_key'),(COALESCE(value::jsonb->>'conversation_id',''))) WHERE kind='run'")
+            connection.execute("CREATE INDEX IF NOT EXISTS run_status ON entities((value::jsonb->>'status')) WHERE kind='run'")
             connection.execute('CREATE TABLE IF NOT EXISTS memory_embeddings (id text PRIMARY KEY, owner_id text NOT NULL, scope text NOT NULL CHECK(scope IN (\'user\',\'project\')), project_id text, memory_version integer NOT NULL, content_hash text NOT NULL, model text NOT NULL, dimension integer NOT NULL CHECK(dimension BETWEEN 1 AND 4096), embedding public.vector NOT NULL, updated_at text NOT NULL)')
             connection.execute('CREATE INDEX IF NOT EXISTS embedding_scope ON memory_embeddings(owner_id,model,dimension,project_id)')
             if not row:
@@ -160,8 +162,9 @@ class PostgresStore(Store):
             self._assert_runtime_alive()
             if self.conn.in_transaction:
                 raise DomainError('TRANSACTION_NESTED', '禁止嵌套数据库写事务', 500)
+            owner = self._runtime_connection
             try:
-                with self.pool.connection() as connection, connection.transaction():
+                with self._write_connection() as connection, connection.transaction():
                     connection.execute("SET LOCAL lock_timeout='5s'")
                     connection.execute("SET LOCAL statement_timeout='30s'")
                     connection.execute('SELECT pg_advisory_xact_lock(%s)', (self._write_key,))
@@ -169,6 +172,7 @@ class PostgresStore(Store):
                     try:
                         before = self.persistent_bytes()
                         live_before = self._live_bytes()
+                        self._local.live_estimate = live_before
                         budget_before = self.capacity_measure() if hasattr(self, 'capacity_measure') else None
                         yield
                         after = self.persistent_bytes()
@@ -182,9 +186,28 @@ class PostgresStore(Store):
                             if budget_after > self.capacity_limit() and budget_after > budget_before:
                                 raise DomainError('STORAGE_LIMIT', '本地持久数据容量已达上限，请先清理数据', 507)
                     finally:
+                        self._local.live_estimate = None
                         self._local.connection = None
             except (psycopg.Error, PoolTimeout) as exc:
+                if owner is not None and owner.closed:
+                    self._runtime_lost = True
+                    self._assert_runtime_alive()
                 raise database_error(exc) from None
+            except DomainError:
+                if owner is not None and owner.closed:
+                    self._runtime_lost = True
+                    self._assert_runtime_alive()
+                raise
+
+    @contextmanager
+    def _write_connection(self):
+        # The same database session owns the scheduler lock and commits its
+        # writes. Terminating it also rolls back any uncommitted work.
+        if self._runtime_connection is not None:
+            yield self._runtime_connection
+        else:
+            with self.pool.connection() as connection:
+                yield connection
 
     @contextmanager
     def _read_transaction(self):
@@ -195,6 +218,7 @@ class PostgresStore(Store):
             try:
                 with self.pool.connection() as connection, connection.transaction():
                     connection.execute("SET LOCAL lock_timeout='5s'")
+                    connection.execute("SET LOCAL statement_timeout='30s'")
                     connection.execute('SELECT pg_advisory_xact_lock_shared(%s)', (self._write_key,))
                     self._local.connection = connection
                     try:
@@ -212,6 +236,17 @@ class PostgresStore(Store):
         with self._read_transaction():
             return super().list(kind, project_id)
 
+    def _json_text(self, field):
+        return f"(value::jsonb->>'{field}')"
+
+    def find_project_run(self, project_id, key, conversation_id=None):
+        with self._read_transaction():
+            return super().find_project_run(project_id, key, conversation_id)
+
+    def active_runs(self):
+        with self._read_transaction():
+            return super().active_runs()
+
     def _live_bytes(self):
         # Conservatively count primary/secondary index keys and tuple headers.
         row = self.conn.execute('SELECT COALESCE(SUM(octet_length(value)+octet_length(kind)+octet_length(id)+COALESCE(octet_length(project_id),0)+320),0) FROM entities').fetchone()
@@ -221,18 +256,30 @@ class PostgresStore(Store):
     def put(self, kind, value):
         if not self.conn.in_transaction:
             raise DomainError('TRANSACTION_REQUIRED', '数据库写入必须位于事务内', 500)
-        # Test the new payload before interning: rejected large writes must not
-        # allocate arbitrarily large TOAST files that rollback cannot truncate.
-        encoded_size = len(dumps(value).encode('utf-8'))+len(kind.encode())+len(str(value['id']).encode())+320
-        existing = self.conn.execute('SELECT octet_length(value)+octet_length(kind)+octet_length(id)+COALESCE(octet_length(project_id),0)+320 FROM entities WHERE kind=? AND id=?', (kind,str(value['id']))).fetchone()
-        delta = encoded_size-(existing[0] if existing else 0)
-        if delta > 0 and self._live_bytes()+delta > self.max_database_bytes:
-            raise DomainError('STORAGE_LIMIT', '数据库容量不足，请先清理数据', 507)
         return super().put(kind, value)
+
+    def _put_encoded(self, kind, identifier, project_id, value):
+        # Count the actual stored payload, including interned blobs. Use an
+        # estimate within the transaction and verify it against SQL at commit.
+        encoded_size = sum(len(part.encode('utf-8')) for part in (kind, identifier, project_id or '', value)) + 320
+        existing = self.conn.execute(
+            'SELECT octet_length(value)+octet_length(kind)+octet_length(id)'
+            '+COALESCE(octet_length(project_id),0)+320 FROM entities WHERE kind=? AND id=?',
+            (kind, identifier),
+        ).fetchone()
+        delta = encoded_size-(existing[0] if existing else 0)
+        estimate = getattr(self._local, 'live_estimate', None)
+        if estimate is None:
+            estimate = self._live_bytes()
+        if delta > 0 and estimate + delta > self.max_database_bytes:
+            raise DomainError('STORAGE_LIMIT', '数据库容量不足，请先清理数据', 507)
+        super()._put_encoded(kind, identifier, project_id, value)
+        self._local.live_estimate = estimate + delta
 
     def delete(self, kind, id):
         if not self.conn.in_transaction:
             raise DomainError('TRANSACTION_REQUIRED', '数据库写入必须位于事务内', 500)
+        self._local.live_estimate = None
         return super().delete(kind, id)
 
     def check_capacity(self, incoming_bytes=0):
@@ -242,15 +289,16 @@ class PostgresStore(Store):
             if self._live_bytes()+incoming_bytes+16*1024 > self.max_database_bytes:
                 raise DomainError('STORAGE_LIMIT', '数据库剩余容量不足，请先清理数据', 507)
 
-    def database_stats(self):
+    def persistent_bytes(self):
         with self.lock:
             row = self.conn.execute("SELECT COALESCE(SUM(pg_total_relation_size(c.oid)),0) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=? AND c.relkind IN ('r','m')", (self.schema,)).fetchone()
-            allocated = int(row[0])
+            return int(row[0])
+
+    def database_stats(self):
+        with self.lock:
+            allocated = self.persistent_bytes()
             live = self._live_bytes()
             return {'allocated_bytes':allocated,'live_bytes':live,'reusable_bytes':max(0,allocated-live),'limit_bytes':self.max_database_bytes,'backend':self.health_backend,'schema':self.schema,'reusable_estimate':True}
-
-    def persistent_bytes(self):
-        return self.database_stats()['allocated_bytes']
 
     def checkpoint(self):
         # PostgreSQL WAL/checkpoints belong to the DBA, never fake SQLite PRAGMA.
@@ -329,11 +377,10 @@ class PostgresStore(Store):
             raise DomainError('RUNTIME_REQUIRED', '恢复任务前须取得独占调度器锁', 409)
         count = 0
         with self.tx():
-            for run in self.list('run'):
-                if run['status'] in ('queued','running','validating'):
-                    run.update(status='interrupted', error={'code':'INTERRUPTED','message':'服务重启，请手动重试','retryable':True},updated_at=now())
-                    self.put('run', run)
-                    count += 1
+            for run in self.active_runs():
+                run.update(status='interrupted', error={'code':'INTERRUPTED','message':'服务重启，请手动重试','retryable':True},updated_at=now())
+                self.put('run', run)
+                count += 1
         return count
 
     def close(self):
@@ -379,11 +426,14 @@ class PostgresStore(Store):
             raise DomainError('EMBEDDING_INVALID', '检索向量维度不一致', 422)
         self.check_capacity(len(vector.encode())+2048)
         self.conn.execute('INSERT INTO memory_embeddings(id,owner_id,scope,project_id,memory_version,content_hash,model,dimension,embedding,updated_at) VALUES(?,?,?,?,?,?,?,?,?::public.vector,?) ON CONFLICT(id) DO UPDATE SET owner_id=excluded.owner_id,scope=excluded.scope,project_id=excluded.project_id,memory_version=excluded.memory_version,content_hash=excluded.content_hash,model=excluded.model,dimension=excluded.dimension,embedding=excluded.embedding,updated_at=excluded.updated_at', tuple(record.get(field) for field in ('id','owner_id','scope','project_id','memory_version','content_hash','model','dimension'))+(vector,record['updated_at']))
+        self._local.live_estimate = None
 
     def delete_embedding(self, memory_id):
         if not self.conn.in_transaction:
             raise DomainError('TRANSACTION_REQUIRED', '向量删除必须位于事务内', 500)
-        self.conn.execute('DELETE FROM memory_embeddings WHERE id=?', (memory_id,))
+        deleted = self.conn.execute('DELETE FROM memory_embeddings WHERE id=?', (memory_id,))
+        if deleted.rowcount:
+            self._local.live_estimate = None
 
     def get_embedding(self, memory_id):
         with self._read_transaction():

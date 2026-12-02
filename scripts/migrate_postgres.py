@@ -1,4 +1,4 @@
-"""Validate and copy a stopped SQLite workspace into an empty PostgreSQL schema.
+"""Validate and copy a SQLite workspace or portable ZIP into an empty PostgreSQL schema.
 
 The source is opened read-only, normalized only in a temporary copy, and never
 removed. Point --data-dir at the existing media directory; media is not moved.
@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -16,10 +17,12 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from backend.postgres_store import PostgresStore, DEFAULT_SCHEMA
+import psycopg
+from psycopg import sql
+from backend.postgres_store import PostgresStore, DEFAULT_SCHEMA, valid_schema
 from backend.store import Store, DomainError
 from scripts.backup import validate
-from scripts.photo_backup import asset_records, reference_files, safe_filename
+from scripts.photo_backup import asset_records, checksum, reference_files, safe_filename, unpack_validated
 
 
 def digest_rows(rows):
@@ -47,21 +50,63 @@ def validate_media(path, data_dir):
         if not file.is_file() or file.is_symlink() or file.parent.is_symlink() or file.parent.parent.is_symlink():
             raise ValueError('Reference frames missing: --data-dir must point at the original workspace media')
 
+def validate_empty_target(url, schema):
+    """Check a preview target without bootstrapping its schema or media directory."""
+    with psycopg.connect(url, connect_timeout=5) as connection:
+        for table in ('entities', 'memory_embeddings'):
+            exists = connection.execute('SELECT to_regclass(%s)', (f'{schema}.{table}',)).fetchone()[0]
+            if exists and connection.execute(
+                sql.SQL('SELECT EXISTS(SELECT 1 FROM {}.{})').format(sql.Identifier(schema), sql.Identifier(table))
+            ).fetchone()[0]:
+                raise DomainError('MIGRATION_TARGET_NOT_EMPTY', '迁移目标已有数据，禁止覆盖', 409)
+
+
+def install_media(source, destination):
+    """Publish validated files before committing rows; an interrupted copy can resume."""
+    for group in ('photo-assets', 'style-references'):
+        for file in sorted((source / group).glob('**/*')):
+            if not file.is_file():
+                continue
+            relative = file.relative_to(source)
+            target = destination / relative
+            if any((destination.joinpath(*relative.parts[:depth])).is_symlink()
+                   for depth in range(1, len(relative.parts) + 1)):
+                raise ValueError('Restore media destination contains a symbolic link')
+            if target.exists():
+                if not target.is_file() or checksum(file) != checksum(target):
+                    raise ValueError('Restore media destination already contains a different file')
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.restore-') as staged:
+                with file.open('rb') as reader:
+                    shutil.copyfileobj(reader, staged)
+                staged.flush()
+                os.fsync(staged.fileno())
+                os.link(staged.name, target)
+
 
 def migrate(source, database_url, data_dir, *, schema=DEFAULT_SCHEMA, confirm=False):
     source = Path(source).resolve()
+    schema = valid_schema(schema)
+    if source.suffix.lower() == '.zip':
+        with unpack_validated(source) as media:
+            return _migrate(media / 'studio.sqlite3', database_url, data_dir, schema, confirm, media)
+    return _migrate(source, database_url, data_dir, schema, confirm)
+
+
+def _migrate(source, database_url, data_dir, schema, confirm, media=None):
     validate(source)
+    validate_media(source, media or data_dir)
     original_rows = rows_from_sqlite(source)
     plan = {'source_schema':'sqlite','target_backend':'postgresql','source_entities':len(original_rows),
             'source_counts':dict(Counter(row[0] for row in original_rows)), 'source_digest':digest_rows(original_rows),
             'schema':schema,'source_retained':True,'media_directory':str(Path(data_dir).resolve())}
+    if not confirm:
+        validate_empty_target(database_url, schema)
+        return {**plan, 'status':'validated', 'next_step':'Stop source and target writers, then repeat with --confirm'}
     target = PostgresStore(data_dir, database_url, schema=schema, initialize=False)
     try:
-        with target.tx():
-            if target.conn.execute('SELECT COUNT(*) FROM entities').fetchone()[0] or target.conn.execute('SELECT COUNT(*) FROM memory_embeddings').fetchone()[0]:
-                raise DomainError('MIGRATION_TARGET_NOT_EMPTY', '迁移目标已有数据，禁止覆盖', 409)
-        if not confirm:
-            return {**plan,'status':'validated','next_step':'Stop SQLite writers and repeat with --confirm to import into the empty target'}
+        target.acquire_runtime()
         with tempfile.TemporaryDirectory(prefix='aigc-pg-migrate-') as temporary:
             directory = Path(temporary)
             staged = directory/'studio.sqlite3'
@@ -72,7 +117,7 @@ def migrate(source, database_url, data_dir, *, schema=DEFAULT_SCHEMA, confirm=Fa
             staged_store = Store(directory,max_database_bytes=max(staged.stat().st_size*4,512*1024*1024))
             staged_store.close()
             validate(staged)
-            validate_media(staged, data_dir)
+            validate_media(staged, media or data_dir)
             rows = rows_from_sqlite(staged)
             expected_digest = digest_rows(rows)
             with target.tx():
@@ -91,6 +136,8 @@ def migrate(source, database_url, data_dir, *, schema=DEFAULT_SCHEMA, confirm=Fa
                 validate(exported)
                 if digest_rows(rows_from_sqlite(source)) != plan['source_digest']:
                     raise DomainError('MIGRATION_SOURCE_CHANGED', '迁移期间源数据库改变，请停止源服务后重试；目标事务已回滚', 409)
+                if media:
+                    install_media(media, target.path)
             # A stopped source must still match its preflight snapshot. Never
             # delete it; the operator controls service cutover and archival.
             source_unchanged = digest_rows(rows_from_sqlite(source)) == plan['source_digest']
@@ -116,7 +163,7 @@ def main():
         raise SystemExit('Database URL environment variable is not configured')
     try:
         print(json.dumps(migrate(args.source,url,args.data_dir,schema=args.schema,confirm=args.confirm),ensure_ascii=False,indent=2))
-    except (DomainError,ValueError,sqlite3.Error) as exc:
+    except (DomainError,ValueError,sqlite3.Error,psycopg.Error,OSError) as exc:
         message = exc.message if isinstance(exc,DomainError) else 'Migration validation failed; source data was retained'
         raise SystemExit(message) from None
 

@@ -12,6 +12,12 @@ def type_of(m):
 def memory_bucket(m):
     return (m['scope'],m.get('project_id') if m['scope']=='project' else None)
 
+def evolution_compatible(old, new):
+    """An evolution may replace an item only within the same authority and type."""
+    return (old['id'] != new['id'] and memory_bucket(old) == memory_bucket(new)
+            and type_of(old) == type_of(new)
+            and old.get('owner_id', 'local-owner') == new.get('owner_id', 'local-owner'))
+
 def type_count(store,bucket,memory_type,statuses=('candidate','confirmed'),exclude_id=None):
     return sum(1 for m in store.list('memory') if m['id']!=exclude_id and m['status'] in statuses and memory_bucket(m)==bucket and type_of(m)==memory_type)
 
@@ -35,12 +41,19 @@ def extract_candidates(store,project,scan,scope,proposals):
     project_id=project['id'] if scope=='project' else None
     bucket=(scope,project_id)
     excluded={x['id'] for x in store.list('excluded_source')}
+    scanned = {message['id']: message for message in scan}
+    def source_is_current(identifier):
+        original = scanned.get(identifier)
+        current = store.get('message', identifier, False)
+        return (identifier not in excluded and original and current
+                and current.get('version', 1) == original.get('version', 1)
+                and current['content'] == original['content'])
     existing={m['content'].strip() for m in store.list('memory') if m['status'] in ('candidate','confirmed') and memory_bucket(m)==bucket}
     created=[];skipped=[];batch=set()
     for p in proposals:
         content=p['content'].strip()
         sources=p.get('source_message_ids') or []
-        if any(s in excluded or not store.get('message',s,False) for s in sources):
+        if any(not source_is_current(s) for s in sources):
             # Never echo invalidated source text back into results or memories.
             skipped.append({'reason':'source_invalidated','cited_sources':len(sources)});continue
         if content in existing or content in batch:skipped.append({'content':content[:60],'reason':'duplicate'});continue
@@ -60,6 +73,8 @@ def rule_conflicts(new_mem,others):
     if t=='episode':return []
     out=[]
     for m in others:
+        if not evolution_compatible(m, new_mem):
+            continue
         if m['content'] in new_mem['content'] or new_mem['content'] in m['content']:
             out.append((m,'内容互相包含，疑似同一记忆的细化或改写'));continue
         if t=='core':
@@ -77,13 +92,58 @@ def create_evolution_proposals(store,new_mem,pairs,source):
     Both sides' versions are frozen so a later edit cannot be promoted by an
     in-flight proposal (A05)."""
     created=[];skipped=[]
-    pending={(e['memory_id'],e['superseded_by']) for e in store.list('evolution') if e['status']=='pending'}
+    pending = [e for e in store.list('evolution') if e['status'] == 'pending']
     for old,reason in pairs:
-        if old['id']==new_mem['id']:continue
-        if (old['id'],new_mem['id']) in pending:skipped.append({'old_id':old['id'],'reason':'pending_exists'});continue
+        if not evolution_compatible(old, new_mem):
+            skipped.append({'old_id':old['id'],'reason':'incompatible_authority'});continue
+        matching = [e for e in pending if e['memory_id'] == old['id'] and e['superseded_by'] == new_mem['id']]
+        if any(e.get('old_version') == old['version'] and e.get('new_version') == new_mem['version'] for e in matching):
+            skipped.append({'old_id':old['id'],'reason':'pending_exists'});continue
+        for obsolete in matching:
+            obsolete.update(status='dismissed', decided_at=now(), invalidation_reason='memory_version_changed')
+            store.put('evolution', obsolete)
         e={'id':uid(),'scope':new_mem['scope'],'project_id':new_mem.get('project_id') if new_mem['scope']=='project' else None,'memory_id':old['id'],'superseded_by':new_mem['id'],'old_version':old['version'],'new_version':new_mem['version'],'reason':str(reason)[:300],'source':source,'status':'pending','created_at':now()}
-        store.put('evolution',e);pending.add((old['id'],new_mem['id']));created.append(e)
+        store.put('evolution',e);pending.append(e);created.append(e)
     return created,skipped
+
+def invalidate_pending_policy_contexts(store, memory):
+    """A newly confirmed constraint or declared exception can stale live work."""
+    if not (type_of(memory) in ('core', 'negative') or memory.get('required')
+            or memory.get('pinned') or memory.get('conflict_key')
+            or memory.get('overrides_memory_ids')):
+        return
+    project_id = memory.get('project_id') if memory['scope'] == 'project' else None
+    pending = {p['run_id']: p for p in store.list('proposal', project_id)
+               if p.get('run_id') and p['status'] == 'pending'}
+    runs = {r['id']: r for r in store.active_runs()}
+    for run_id in pending:
+        run = store.get('run', run_id, False)
+        if run:
+            runs[run_id] = run
+    for run in runs.values():
+        if (not run.get('project_id') or (project_id and run['project_id'] != project_id)
+                or run.get('kind') not in ('expand', 'timeline', 'rewrite', 'chat')):
+            continue
+        snapshot = store.get('context', run['context_id'], False)
+        if (not snapshot or not snapshot['valid'] or snapshot.get('context_policy') == 'isolated'
+                or memory['id'] in snapshot.get('memory_ids', [])):
+            continue
+        project = store.get('project', run['project_id'], False)
+        if not project or project.get('owner_id', 'local-owner') != memory.get('owner_id', 'local-owner'):
+            continue
+        snapshot.update(valid=False, messages=[], memories=[],
+                        summary={'text':'','source_message_ids':[],'method':'invalidated'}, invalidated_at=now())
+        store.put('context', snapshot)
+        if run['status'] in ('queued', 'running', 'validating'):
+            run.update(status='cancelled', error={'code':'CONTEXT_INVALIDATED',
+                       'message':'记忆规则已更新，请重新生成','retryable':False}, updated_at=now())
+            store.put('run', run)
+        proposal = pending.get(run['id'])
+        if proposal:
+            proposal.update(status='dismissed', document={'story':None,'beats':[],'shots':[]},
+                            diff={'redacted':True}, issues=[], source_invalidated=True,
+                            invalidation_reason='memory_policy_changed', updated_at=now())
+            store.put('proposal', proposal)
 
 def invalidate(store,message_ids=(),memory_ids=()):
     """Invalidate provenance descendants, not only the first cached snapshot.
