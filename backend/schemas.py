@@ -156,7 +156,7 @@ class Story(Strict):
     title: str = Field(min_length=1)
     synopsis: str = Field(min_length=1)
     assumptions: list[str] = Field(default_factory=list)
-    characters: list[Character] = Field(min_length=1)
+    characters: list[Character]
     scenes: list[Scene] = Field(min_length=1)
     confirmed: bool = False
     @field_validator('characters','scenes')

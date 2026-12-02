@@ -54,6 +54,27 @@ def test_input_boundary(client):
         assert res.status_code == 422
     assert client.get("/api/projects").json() == []
 
+
+def test_character_free_brief_keeps_empty_cast_through_video_export(client):
+    created = client.post('/api/projects', json={'brief': {
+        'description': '冬夜站台的长椅上有一只蓝色纸鹤，画面没有人物。',
+        'duration_seconds': 5, 'must_include': ['蓝色纸鹤'], 'must_avoid': ['人物', '文字'],
+        'prompt_profile':'motion_first_image_to_video',
+    }})
+    assert created.status_code == 201, created.text
+    project = created.json()
+    project = apply(client, project, run(client, project))
+    assert project['document']['story']['characters'] == []
+    endpoint = f"/api/projects/{project['id']}"
+    confirmed = client.post(f'{endpoint}/story/confirm', json={'base_revision': project['current_revision']})
+    assert confirmed.status_code == 200, confirmed.text
+    project = confirmed.json()
+    project = apply(client, project, run(client, project, 'timeline'))
+    assert all(not beat['character_ids'] for beat in project['document']['beats'])
+    exported = client.get(f'{endpoint}/exports?format=markdown')
+    assert exported.status_code == 200, exported.text
+    assert '主人公' not in exported.text and '蓝色纸鹤' in exported.text
+
 def test_candidate_version_export_and_restore(client):
     from evals.runner import validate_document
     p = project(client)

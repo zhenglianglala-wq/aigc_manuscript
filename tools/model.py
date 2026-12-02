@@ -1,10 +1,51 @@
 """Only OpenAI-compatible chat/completions JSON protocol; no implicit calls."""
 import os,json,asyncio,time
 from pathlib import Path
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
 import httpx
 from datetime import datetime,timezone
 from backend.store import DomainError,now
 from context.assembly import render_memory_block
+
+_ZHIPU_ACCOUNT_ERRORS = {
+    '1113': ('UPSTREAM_BALANCE_REQUIRED', '智谱账户余额不足，请检查开放平台账户'),
+    '1309': ('UPSTREAM_SUBSCRIPTION_EXPIRED', '智谱 GLM Coding Plan 已到期，请在智谱控制台检查套餐或使用开放平台 API Key'),
+    '1311': ('UPSTREAM_MODEL_UNAVAILABLE', '当前智谱套餐没有该模型的调用权限'),
+    '1314': ('UPSTREAM_SUBSCRIPTION_EXPIRED', '智谱企业套餐已失效，请联系企业管理员'),
+    '1315': ('UPSTREAM_KEY_SCOPE', '该智谱 Key 仅限企业编程套餐，请使用开放平台 API Key'),
+}
+_ZHIPU_QUOTA_ERRORS = {'1308', '1310', '1313', '1316', '1317', '1318', '1319', '1320', '1321'}
+_MAX_AUTO_RETRY_WAIT = 10
+
+
+def _rate_limit(response, base_url):
+    if urlsplit(base_url).hostname == 'open.bigmodel.cn':
+        try:
+            code = str(response.json()['error']['code'])
+        except (ValueError, KeyError, TypeError):
+            code = ''
+        if code in _ZHIPU_ACCOUNT_ERRORS:
+            return DomainError(*_ZHIPU_ACCOUNT_ERRORS[code], 502)
+        if code in _ZHIPU_QUOTA_ERRORS:
+            return DomainError('UPSTREAM_QUOTA_EXHAUSTED', '智谱账户已达到当前使用限额，请检查配额与恢复时间', 502)
+        if code == '1305':
+            return DomainError('UPSTREAM_RATE_LIMIT', '智谱模型当前请求过多，请稍后重试', 502, True)
+    return DomainError('UPSTREAM_RATE_LIMIT', '上游触发速率限制，请稍后重试', 502, True)
+
+
+def _retry_wait(value, attempt):
+    if value:
+        if value.isascii() and value.isdecimal() and len(value) <= 10:
+            return int(value)
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is not None:
+                return max(0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return 2 ** attempt
+
 
 async def complete(store,run,settings,approval_id,payload,approval_kind="approval",image_urls=None):
     key=os.environ.get('LLM_API_KEY','')
@@ -40,11 +81,16 @@ async def complete(store,run,settings,approval_id,payload,approval_kind="approva
             if known and ap['budget'] is not None and ap['spent']+ap.get('reserved',0)+reserve>ap['budget']:raise DomainError('BUDGET_EXCEEDED','本地预算预检查未通过',403)
             ap['calls_used']+=1;ap['reserved']=ap.get('reserved',0)+(reserve or 0);store.put(approval_kind,ap)
             r['prompt_version']=rules['version'];r['steps'].append({'step':'model_request','attempt':attempt+1,'status':'running','at':now(),'model':settings['model']});store.put('run',r)
-        response=None;usage={};success=False;retry=False;error=None
+        response=None;usage={};success=False;retry=False;error=None;delay=0.15*(2**attempt)
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(90),follow_redirects=False) as client:
                 response=await client.post(settings['base_url'].rstrip('/')+'/chat/completions',headers={'Authorization':'Bearer '+key},json={'model':settings['model'],'messages':messages,'temperature':settings['temperature'],'max_tokens':settings['max_output_tokens'],'response_format':{'type':'json_object'}})
-            if response.status_code in (429,500,502,503,504):
+            if response.status_code == 429:
+                limit = _rate_limit(response, settings['base_url'])
+                delay = _retry_wait(response.headers.get('Retry-After'), attempt)
+                retry = limit.retryable and delay <= _MAX_AUTO_RETRY_WAIT
+                raise limit
+            if response.status_code in (500,502,503,504):
                 retry=True;raise DomainError('UPSTREAM_RETRY','上游暂时不可用',502,True)
             if response.status_code in (401,403):raise DomainError('UPSTREAM_AUTH','上游鉴权失败',502)
             if response.status_code>=400:raise DomainError('UPSTREAM_ERROR',f'上游 HTTP {response.status_code}',502)
@@ -52,7 +98,7 @@ async def complete(store,run,settings,approval_id,payload,approval_kind="approva
             success=True
         except (httpx.TimeoutException,httpx.NetworkError):retry=True;error=DomainError('UPSTREAM_NETWORK','上游连接失败或超时',502,True)
         except DomainError as exc:error=exc
-        except (ValueError,KeyError,TypeError):error=DomainError('MODEL_OUTPUT_INVALID','模型未返回有效 JSON；未保存正式产物',502)
+        except (ValueError,KeyError,IndexError,TypeError):error=DomainError('MODEL_OUTPUT_INVALID','模型未返回有效 JSON；未保存正式产物',502)
         finally:
             with store.tx():
                 ap=store.get(approval_kind,approval_id);ap['reserved']=max(0,ap.get('reserved',0)-(reserve or 0))
@@ -72,4 +118,4 @@ async def complete(store,run,settings,approval_id,payload,approval_kind="approva
                 u['price_date']=settings.get('price_date');store.put('run',r)
         if success:return result
         if not retry or attempt==2:raise error
-        await asyncio.sleep(0.15*(2**attempt))
+        await asyncio.sleep(delay)

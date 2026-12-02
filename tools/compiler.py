@@ -33,7 +33,8 @@ def compile_document(document,brief):
             if brief.get('performance_mode')=='emotional_micro':
                 prompt+='；'.join(f"{b['start_second']-start}–{b['end_second']-start}秒：{b['visual']}；{b['action']}；{b['camera']}；{b.get('continuity','')}" for b in group)
             else:prompt+='；'.join(unique('visual')+unique('action')+unique('camera'))
-        shots.append({'id':f'shot-{start}','start_second':group[0]['start_second'],'end_second':group[-1]['end_second'],'prompt':prompt,'beat_seconds':[b['start_second'] for b in group],'continuity':'保持人物、道具与场景一致','profile':profile,'profile_version':PROFILES[profile]['version'],'capability_verified':False})
+        continuity = '保持人物、道具与场景一致' if characters else '保持主体、道具与场景一致'
+        shots.append({'id':f'shot-{start}','start_second':group[0]['start_second'],'end_second':group[-1]['end_second'],'prompt':prompt,'beat_seconds':[b['start_second'] for b in group],'continuity':continuity,'profile':profile,'profile_version':PROFILES[profile]['version'],'capability_verified':False})
     doc['shots']=shots;doc['prompt_profile']=profile;doc['prompt_profile_metadata']=PROFILES[profile]
     doc['negative_constraints']=brief['must_avoid'];doc['negative_constraints_exported_as_prompt']=False
     return doc

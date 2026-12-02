@@ -41,6 +41,42 @@ def test_retry_consumes_approval_limit(tmp_path, monkeypatch):
     assert store.get("run", "run")["usage"]["cost"] is None
     store.conn.close()
 
+@pytest.mark.parametrize('provider_code,expected', [('1309', 'UPSTREAM_SUBSCRIPTION_EXPIRED'),
+                                                     ('1308', 'UPSTREAM_QUOTA_EXHAUSTED')])
+def test_zhipu_account_limit_does_not_retry(tmp_path, monkeypatch, provider_code, expected):
+    def handler(_):
+        return httpx.Response(429, json={'error': {'code': provider_code, 'message': 'provider-only details'}})
+
+    store, run, settings = prepared(tmp_path, monkeypatch, handler)
+    settings['base_url'] = 'https://open.bigmodel.cn/api/paas/v4'
+    with pytest.raises(DomainError) as failure:
+        asyncio.run(model.complete(store, run, settings, 'approval', {}))
+    assert failure.value.code == expected and not failure.value.retryable
+    assert 'provider-only details' not in failure.value.message
+    assert store.get('approval', 'approval')['calls_used'] == 1
+    store.close()
+
+
+@pytest.mark.parametrize('retry_after,expected_calls,expected_waits', [('2', 3, [2, 2]), ('60', 1, [])])
+def test_zhipu_congestion_respects_retry_after(tmp_path, monkeypatch, retry_after, expected_calls, expected_waits):
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    def handler(_):
+        return httpx.Response(429, headers={'Retry-After': retry_after}, json={'error': {'code': '1305'}})
+
+    store, run, settings = prepared(tmp_path, monkeypatch, handler)
+    monkeypatch.setattr(model.asyncio, 'sleep', sleep)
+    settings['base_url'] = 'https://open.bigmodel.cn/api/paas/v4'
+    with pytest.raises(DomainError) as failure:
+        asyncio.run(model.complete(store, run, settings, 'approval', {}))
+    assert failure.value.code == 'UPSTREAM_RATE_LIMIT' and failure.value.retryable
+    assert store.get('approval', 'approval')['calls_used'] == expected_calls
+    assert sleeps == expected_waits
+    store.close()
+
 def test_reported_usage_and_cost(tmp_path, monkeypatch):
     def handler(req): return httpx.Response(200, json={"choices": [{"message": {"content": '{"reply":"hello"}'}}], "usage": {"prompt_tokens": 100, "completion_tokens": 50}})
     store, r, settings = prepared(tmp_path, monkeypatch, handler, known=True)
