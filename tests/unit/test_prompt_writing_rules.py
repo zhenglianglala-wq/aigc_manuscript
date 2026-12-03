@@ -1,5 +1,5 @@
 from tools.prompt_quality import photo_quality,video_quality
-from tools.compiler import compile_document
+from tools.compiler import check_document,compile_document
 
 
 def test_diagnosis_shows_evidence_not_a_quality_winner():
@@ -21,7 +21,23 @@ def test_motion_profile_keeps_later_actions_and_camera_changes():
     prompt=doc['shots'][0]['prompt']
     assert prompt.index('抬头')<prompt.index('转身')<prompt.index('跳下窗台')
     assert '镜头下摇' in prompt and '2–3秒' in prompt
-    assert doc['shots'][0]['profile_version']=='1.2'
+    assert doc['shots'][0]['profile_version']=='1.3'
+    assert '原生 24 fps' in prompt and '跨秒保持运动方向' in prompt
+
+
+def test_saved_legacy_shots_still_validate_and_new_shots_keep_literal_exclusions():
+    brief = {'duration_seconds': 1, 'style': '写实', 'aspect_ratio': '16:9', 'language': 'zh',
+             'must_avoid': ['24 fps'], 'must_include': []}
+    document = {'story': {'scenes': [{'id': 'room', 'description': '窗边'}], 'characters': []},
+                'beats': [{'start_second': 0, 'end_second': 1, 'scene_id': 'room', 'character_ids': [],
+                           'visual': '橘猫', 'action': '抬头', 'camera': '固定机位', 'dialogue': '', 'continuity': ''}]}
+    legacy = compile_document(document, brief, legacy=True)
+    current = compile_document(document, brief)
+    assert check_document(legacy, brief)['valid']
+    assert check_document(current, brief)['valid']
+    assert '保留原设定的定镜' in current['shots'][0]['prompt']
+    legacy['shots'][0]['prompt'] = '与旧版不符'
+    assert not check_document(legacy, brief)['valid']
 
 
 def test_video_overload_is_advisory_with_original_evidence():

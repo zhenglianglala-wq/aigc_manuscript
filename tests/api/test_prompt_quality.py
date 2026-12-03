@@ -66,9 +66,10 @@ def test_real_prompt_workflow_passes_scene_guidance_without_extra_calls(client,m
     from test_photos import approval
     p=new_photo(client,'方形摄影海报，纯色背景与浅景深，标题准确为“春日来信”')
     calls=[]
+    written='在纯色背景前，以浅景深拍下方形海报的主体，画面上清楚写着“春日来信”。'
     async def capture(store,run,config,approval_id,payload,**kwargs):
         calls.append(payload)
-        return make_prompt(payload['brief'])
+        return {**make_prompt(payload['brief']),'compiled_prompt':written}
     async def forbidden(*args,**kwargs):raise AssertionError('Prompt writing cannot generate images')
     monkeypatch.setattr('workflows.photo.complete',capture)
     monkeypatch.setattr('workflows.photo.generate_image',forbidden)
@@ -86,8 +87,26 @@ def test_real_prompt_workflow_passes_scene_guidance_without_extra_calls(client,m
     assert run['request']['writing_guidance_snapshot']==calls[0]['scene_guidance']
     assert calls[0]['brief']==p['brief']
     assert calls[0]['current_prompt'] is None
+    assert 'compiled_prompt' in calls[0]['output_schema']['required']
     repeat=client.post(f"/api/photo-projects/{p['id']}/prompt-runs",json={'base_revision':1,'idempotency_key':'scene-guidance','approval_id':ap['id']})
     assert repeat.status_code==202 and repeat.json()['id']==run['id'] and len(calls)==1
     assert repeat.json()['request']['writing_guidance_snapshot']==calls[0]['scene_guidance']
     assert client.get(f"/api/photo-projects/{p['id']}").json()==p
     assert client.get(f"/api/photo-projects/{p['id']}/assets").json()==[]
+    proposal=client.get(f"/api/photo-projects/{p['id']}/proposals").json()[0]
+    assert proposal['prompt']['compiled_prompt']==written
+    p=client.post(f"/api/photo-proposals/{proposal['id']}/apply",json={'base_revision':p['current_revision']}).json()
+    assert p['prompt']['compiled_prompt']==written
+    endpoint=f"/api/photo-projects/{p['id']}/prompt"
+    p=client.patch(endpoint,json={'base_revision':p['current_revision'],'changes':{'lighting':'暖色侧光'}}).json()
+    assert p['prompt']['compiled_prompt_stale'] and p['prompt']['compiled_prompt']==written
+    response=client.post(f'{endpoint}/confirm',json={'base_revision':p['current_revision']})
+    assert response.status_code==409 and 'PHOTO_PROMPT_BODY_STALE' in response.text
+    adjusted=written+'暖色侧光掠过边缘。'
+    p=client.patch(endpoint,json={'base_revision':p['current_revision'],'changes':{'compiled_prompt':adjusted}}).json()
+    assert not p['prompt']['compiled_prompt_stale']
+    p=client.post(f'{endpoint}/confirm',json={'base_revision':p['current_revision']}).json()
+    image=done(client,image_run(client,p,constraint_mode='project',expected_submission_prompt=adjusted).json())
+    assert image['status']=='succeeded'
+    assert image['request']['submission_prompt_text']==adjusted
+    assert len(calls)==1

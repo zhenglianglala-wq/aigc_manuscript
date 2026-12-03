@@ -34,9 +34,12 @@ class PhotoPrompt(Strict):
     # terms. Model output keeps its separate <=30 gate in the workflow.
     negative_constraints: list[str] = Field(default_factory=list,max_length=60)
     assumptions: list[Annotated[str,StringConstraints(min_length=1,max_length=600)]] = Field(default_factory=list,max_length=16)
-    compiled_prompt: str = ''
+    compiled_prompt: str = Field(default='',max_length=16000)
+    compiled_prompt_stale: bool = False
     confirmed: bool = False
     generation_mode: Literal['fixture','openai-compatible'] = 'fixture'
+class PhotoPromptOutput(PhotoPrompt):
+    compiled_prompt: str = Field(min_length=1,max_length=16000)
 class PhotoPromptChanges(Strict):
     subject: str | None = Field(default=None,min_length=1,max_length=3000)
     environment: str | None = Field(default=None,min_length=1,max_length=3000)
@@ -47,6 +50,7 @@ class PhotoPromptChanges(Strict):
     color: str | None = Field(default=None,min_length=1,max_length=2000)
     mood: str | None = Field(default=None,min_length=1,max_length=2000)
     details: str | None = Field(default=None,max_length=4000)
+    compiled_prompt: str | None = Field(default=None,min_length=1,max_length=16000)
     # The editor round-trips the merged list. edit_prompt checks that terms
     # outside the current brief's must_avoid still occupy at most 30 slots.
     negative_constraints: list[str] | None = Field(default=None,max_length=60)
@@ -58,6 +62,7 @@ class PhotoPromptRun(BaseRevision):
     instruction: str = Field(default='',max_length=6000)
     approval_id: str | None = None
 class PhotoImageRun(BaseRevision):
+    constraint_mode: Literal['project','free'] | None = None
     expected_submission_prompt: Annotated[str,StringConstraints(strip_whitespace=False,max_length=50000)] | None = None
     direct_prompt: Annotated[str,StringConstraints(strip_whitespace=False,min_length=1,max_length=16000)] | None = None
     confirm_direct_prompt: bool = False
@@ -89,6 +94,7 @@ class PhotoRecoveryRun(Strict):
     idempotency_key: str = Field(min_length=1,max_length=128)
 
 class PhotoQualityRequest(BaseRevision):
+    constraint_mode: Literal['project','free'] = 'project'
     text: str | None = Field(default=None,min_length=1,max_length=16000)
     baseline: str | None = Field(default=None,min_length=1,max_length=16000)
 

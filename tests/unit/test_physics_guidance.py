@@ -65,4 +65,4 @@ def test_collision_export_keeps_impulse_and_every_phase_without_smoothing():
     assert prompt.index('滚向')<prompt.index('突然反弹')<prompt.index('减速')
     assert '接触木板后向左' in prompt
     assert '动作平稳连续' not in prompt and '运动衔接自然' not in prompt
-    assert doc['shots'][0]['profile_version']=='1.2'
+    assert doc['shots'][0]['profile_version']=='1.3'

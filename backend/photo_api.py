@@ -9,7 +9,7 @@ from backend.photo_schemas import *
 from tools.photo_model import require_approval,model_binding,validate_base_url,validate_aliyun_endpoint,load_image_receipt,receipt_path
 from tools.photo_submission import project_image_prompt,VERSION as SUBMISSION_VERSION
 from tools.prompt_quality import photo_quality
-from workflows.photo import execute_photo,compile_photo_prompt,check_photo_prompt
+from workflows.photo import PROMPT_FIELDS,execute_photo,compile_photo_prompt,check_photo_prompt
 from backend.storage import admit_run,fingerprint
 from backend.style_selection import build_style_snapshot
 
@@ -35,7 +35,9 @@ def register_photo_routes(app,store,tasks,text_settings):
         if purpose=='image' and config['response_format']=='aliyun_url':validate_aliyun_endpoint(config['base_url'])
         require_approval(store,run,config,purpose)
     def launch(p,body,purpose):
-        request=body.model_dump();kind='photo_'+purpose;existing=next((r for r in store.list('run') if r.get('photo_project_id')==p['id'] and r['kind']==kind and r['idempotency_key']==body.idempotency_key),None)
+        # An omitted mode has the same wire contract and fingerprint as an older image request.
+        mode = body.constraint_mode if purpose == 'image' else None
+        request=body.model_dump(exclude={'constraint_mode'} if mode is None else None);kind='photo_'+purpose;existing=next((r for r in store.list('run') if r.get('photo_project_id')==p['id'] and r['kind']==kind and r['idempotency_key']==body.idempotency_key),None)
         config=image_settings() if purpose=='image' else text_settings()
         if existing:
             snapshot={k:v for k,v in config.items() if k not in ('key_present','paid_calls_enabled')}
@@ -49,23 +51,27 @@ def register_photo_routes(app,store,tasks,text_settings):
             return existing,None
         admit_run(store)
         version_match(p,body.base_revision)
+        brief_snapshot = {} if mode == 'free' else deepcopy(p['brief'])
         prompt_snapshot=deepcopy(p['prompt']);prompt_source='project'
         if purpose=='image':
             if body.direct_prompt is not None:
                 if not body.confirm_direct_prompt:raise DomainError('DIRECT_PROMPT_CONFIRM_REQUIRED','请明确确认直接输入的Prompt后生成图片',409)
                 prompt_snapshot={'compiled_prompt':body.direct_prompt};prompt_source='direct'
-                check=check_photo_prompt(prompt_snapshot,p['brief'])
             else:
                 if not p['prompt'] or not p['prompt']['confirmed']:raise DomainError('PHOTO_PROMPT_CONFIRM_REQUIRED','请确认项目Prompt，或直接输入已有Prompt并确认',409)
-                check=check_photo_prompt(p['prompt'],p['brief'])
-            if not check['valid']:raise DomainError('PHOTO_CONSTRAINT_FAILED','Prompt未满足硬约束，请修改后确认',409)
-        run={'id':uid(),'project_id':None,'photo_project_id':p['id'],'kind':kind,'status':'queued','base_revision':p['current_revision'],'mode':config['mode'],'steps':[],'usage':{'input_tokens':0 if config['mode']=='fixture' else None,'output_tokens':0 if config['mode']=='fixture' else None,'cost':0 if config['mode']=='fixture' else None,'cost_status':'fixture' if config['mode']=='fixture' else 'unknown'},'result':None,'error':None,'proposal_id':None,'idempotency_key':body.idempotency_key,'created_at':now(),'updated_at':now(),'request':{**request,'original_request':request,'brief_snapshot':deepcopy(p['brief']),'prompt_snapshot':prompt_snapshot,'prompt_source':prompt_source,'settings_snapshot':{k:v for k,v in config.items() if k not in ('key_present','paid_calls_enabled')}}}
+            if mode == 'free':
+                prompt_snapshot = {'compiled_prompt': prompt_snapshot['compiled_prompt']}
+            elif not check_photo_prompt(prompt_snapshot, p['brief'])['valid']:
+                raise DomainError('PHOTO_CONSTRAINT_FAILED','Prompt未满足项目必含或必避条件，请编辑后重试',409)
+        run={'id':uid(),'project_id':None,'photo_project_id':p['id'],'kind':kind,'status':'queued','base_revision':p['current_revision'],'mode':config['mode'],'steps':[],'usage':{'input_tokens':0 if config['mode']=='fixture' else None,'output_tokens':0 if config['mode']=='fixture' else None,'cost':0 if config['mode']=='fixture' else None,'cost_status':'fixture' if config['mode']=='fixture' else 'unknown'},'result':None,'error':None,'proposal_id':None,'idempotency_key':body.idempotency_key,'created_at':now(),'updated_at':now(),'request':{**request,'original_request':request,'brief_snapshot':brief_snapshot,'prompt_snapshot':prompt_snapshot,'prompt_source':prompt_source,'settings_snapshot':{k:v for k,v in config.items() if k not in ('key_present','paid_calls_enabled')}}}
         if purpose=='image':
-            submitted = body.direct_prompt if prompt_source=='direct' else project_image_prompt(prompt_snapshot,p['brief'])
+            use_project_exclusions = mode == 'project' or (mode is None and prompt_source == 'project')
+            submitted = project_image_prompt(prompt_snapshot, brief_snapshot) if use_project_exclusions else prompt_snapshot['compiled_prompt']
             if len(submitted)>50000:
                 raise DomainError('PHOTO_SUBMISSION_TOO_LONG','合并后的图片Prompt超过50000字符，请精简后重新确认',422)
             if body.expected_submission_prompt is not None and body.expected_submission_prompt != submitted:
                 raise DomainError('PHOTO_SUBMISSION_CHANGED','提交文本与确认预览不一致，请刷新后重新确认',409)
+            run['constraint_mode'] = mode or 'project'
             run['request'].update(submission_prompt_text=submitted,submission_format_version=SUBMISSION_VERSION)
         preflight(run,config,purpose)
         context={'id':uid(),'project_id':None,'photo_project_id':p['id'],'revision':p['current_revision'],'message_ids':[],'memory_ids':[],'reference_ids':[],'summary':{'text':'','source_message_ids':[],'method':'photo-snapshot'},'messages':[],'memories':[],'valid':True,'created_at':now()};run['context_id']=context['id']
@@ -108,8 +114,10 @@ def register_photo_routes(app,store,tasks,text_settings):
     def quality(project_id:str,body:PhotoQualityRequest):
         with store.lock:
             p=photo(project_id);version_match(p,body.base_revision)
-            report=photo_quality(p['brief'],p['prompt'],body.text)
-            return {'project_revision':p['current_revision'],'current':report,'baseline':photo_quality(p['brief'],text=body.baseline) if body.baseline is not None else None,'comparison_notice':'对照仅比较写作线索，不推断哪张图片更好；需要同模型、同参数与人工盲评。'}
+            brief = {'description': ''} if body.constraint_mode == 'free' else p['brief']
+            prompt = None if body.constraint_mode == 'free' else p['prompt']
+            report=photo_quality(brief,prompt,body.text)
+            return {'project_revision':p['current_revision'],'current':report,'baseline':photo_quality(brief,text=body.baseline) if body.baseline is not None else None,'comparison_notice':'对照仅比较写作线索，需要同模型、同参数与人工盲评。'}
     @app.post('/api/photo-assets/{asset_id}/feedback',status_code=201)
     def photo_feedback(asset_id:str,body:PhotoFeedbackNew):
         with store.tx():
@@ -146,6 +154,7 @@ def register_photo_routes(app,store,tasks,text_settings):
             load_image_receipt(store,original)
             request=deepcopy(original['request']);request['approval_id']=None
             run={'id':uid(),'project_id':None,'photo_project_id':project_id,'kind':'photo_image_recovery','status':'queued','base_revision':original['base_revision'],'mode':original['mode'],'steps':[],'usage':{'input_tokens':0,'output_tokens':0,'cost':0,'cost_status':'recovery_no_generation'},'result':None,'error':None,'proposal_id':None,'idempotency_key':body.idempotency_key,'created_at':now(),'updated_at':now(),'request':request,'recovery_of':original_run_id,'context_id':original['context_id']}
+            run['constraint_mode'] = original.get('constraint_mode', request.get('constraint_mode', 'project'))
             store.put('run',run)
         dispatch(run,config);return run
     @app.get('/api/photo-projects/{project_id}/proposals')
@@ -171,12 +180,21 @@ def register_photo_routes(app,store,tasks,text_settings):
             supplied=body.changes.negative_constraints
             if supplied is not None and len(set(supplied)-set(p['brief']['must_avoid']))>30:
                 raise DomainError('INVALID_INPUT','简介约束之外的手动避免项最多30条',422)
-            prompt=deepcopy(p['prompt']);prompt.update(body.changes.model_dump(exclude_none=True));prompt['confirmed']=False;prompt=compile_photo_prompt(prompt,p['brief']);return revised(p,prompt,'manual_prompt')
+            changes=body.changes.model_dump(exclude_none=True)
+            prompt=deepcopy(p['prompt'])
+            if changes.get('compiled_prompt',prompt['compiled_prompt']) != prompt['compiled_prompt']:
+                prompt['compiled_prompt_stale']=False
+            elif any(field in changes and changes[field]!=prompt.get(field) for field in PROMPT_FIELDS):
+                prompt['compiled_prompt_stale']=True
+            prompt.update(changes,confirmed=False)
+            return revised(p,compile_photo_prompt(prompt,p['brief']),'manual_prompt')
     @app.post('/api/photo-projects/{project_id}/prompt/confirm')
     def confirm(project_id:str,body:BaseRevision):
         with store.tx():
             p=photo(project_id);version_match(p,body.base_revision)
             if not p['prompt']:raise DomainError('PHOTO_PROMPT_REQUIRED','请先生成并应用照片Prompt',409)
+            if p['prompt'].get('compiled_prompt_stale'):
+                raise DomainError('PHOTO_PROMPT_BODY_STALE','摄影要素已修改，请同步更新 Prompt 正文后再确认',409)
             check=check_photo_prompt(p['prompt'],p['brief'])
             if not check['valid']:raise DomainError('PHOTO_CONSTRAINT_FAILED','Prompt存在硬约束问题，请编辑修正',409)
             prompt=deepcopy(p['prompt']);prompt['confirmed']=True;return revised(p,prompt,'confirm_prompt')

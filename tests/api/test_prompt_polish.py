@@ -101,7 +101,10 @@ def test_polish_sends_six_fields_to_one_text_call_and_applies_both_prompts(clien
     assert requests[0].url.path == '/v1/chat/completions'
     provider_body = json.loads(requests[0].content)
     assert provider_body['response_format'] == {'type': 'json_object'}
-    model_source = json.loads(provider_body['messages'][-1]['content'])['source']
+    model_input = json.loads(provider_body['messages'][-1]['content'])
+    model_source = model_input['source']
+    assert '前后景视差' in model_input['motion_requirements']
+    assert '原生 24 fps' in model_input['motion_requirements']
     selected_beats = model_source['beats']
     assert [beat['start_second'] for beat in selected_beats] == list(range(5))
     for actual, expected in zip(selected_beats, source['document']['beats'][:5], strict=True):
@@ -119,7 +122,8 @@ def test_polish_sends_six_fields_to_one_text_call_and_applies_both_prompts(clien
     assert proposal['document']['beats'] == source['document']['beats']
     assert proposal['document']['shots'] == source['document']['shots']
     saved_prompts = proposal['document']['prompt_polishes'][shot_id]
-    assert {key: saved_prompts[key] for key in prompts} == prompts
+    assert saved_prompts['image_prompt'] == prompts['image_prompt']
+    assert saved_prompts['video_prompt'] == prompts['video_prompt'] + '\n\n' + model_input['motion_requirements']
     assert saved_prompts['mode'] == 'openai-compatible'
     assert saved_prompts['model'] == 'mock-text-polish'
     assert saved_prompts['source_fingerprint']
@@ -136,7 +140,7 @@ def test_polish_sends_six_fields_to_one_text_call_and_applies_both_prompts(clien
     assert spreadsheet.status_code == 200, spreadsheet.text
     rows = list(csv.DictReader(io.StringIO(spreadsheet.content.decode('utf-8-sig'))))
     assert len(rows) == 6
-    assert all({key: row[key] for key in prompts} == prompts for row in rows[:5])
+    assert all({key: row[key] for key in prompts} == {key: saved_prompts[key] for key in prompts} for row in rows[:5])
     assert all(rows[5][key] == '' for key in prompts)
 
     replay = client.post(f'{endpoint}/runs', json=body)

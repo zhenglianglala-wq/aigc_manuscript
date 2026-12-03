@@ -6,6 +6,7 @@ from agents import fixture
 from tools.compiler import compile_document,check_document
 from tools.model import complete
 from tools.prompt_polish import assemble_polished_prompts, polish_source
+from tools.video_motion import motion_suffix
 from tools.physics_guidance import physics_guidance
 from tools.performance_guidance import performance_guidance
 from memory.lifecycle import scan_messages,extract_candidates,create_evolution_proposals,type_of,memory_bucket
@@ -166,6 +167,7 @@ async def execute(store,run_id,settings):
                 generated = await complete(store, run, settings, req.get('approval_id'), {
                     'task': kind,
                     'source': source,
+                    'motion_requirements': motion_suffix(source['brief']).strip(),
                     'output_schema': {'image_prompt': 'string', 'video_prompt': 'string'},
                 })
             with store.tx():

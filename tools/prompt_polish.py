@@ -3,6 +3,7 @@
 from backend.schemas import PolishedPrompts
 from backend.storage import fingerprint
 from backend.store import DomainError
+from tools.video_motion import motion_suffix
 
 
 BEAT_FIELDS = ('start_second', 'end_second', 'visual', 'action', 'camera', 'dialogue',
@@ -56,6 +57,7 @@ def assemble_polished_prompts(output, source, mode, model):
     exclusions = source['brief'].get('must_avoid', [])
     if any(term in prompt for prompt in prompts.values() for term in exclusions):
         raise DomainError('MODEL_OUTPUT_INVALID', '润色正文包含项目禁止项，请重新生成', 422)
+    prompts['video_prompt'] += motion_suffix(source['brief'])
     if exclusions:
         avoid_line = '\n\n避免内容：' + '、'.join(exclusions) + '。'
         prompts = {key: prompt + avoid_line for key, prompt in prompts.items()}

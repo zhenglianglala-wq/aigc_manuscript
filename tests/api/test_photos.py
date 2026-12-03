@@ -68,6 +68,72 @@ def approval(client, p, purpose="image"):
     assert response.status_code == 201, response.text
     return response.json()
 
+def test_image_modes_isolate_project_constraints_and_provider_text(client, monkeypatch):
+    sent = []
+
+    def provider(request):
+        sent.append(json.loads(request.content)['prompt'])
+        return httpx.Response(200, json={'data': [{'b64_json': base64.b64encode(png_bytes()).decode()}]})
+
+    image_transport(monkeypatch, provider)
+    image_config(client)
+    p = client.post('/api/photo-projects', json={'brief': {
+        'description': '窗边橘猫', 'must_include': ['橘猫'], 'must_avoid': ['商标'],
+    }}).json()
+    project_url = f"/api/photo-projects/{p['id']}"
+    independent = '  雨中车站挂着商标\n'
+    request = {'base_revision': p['current_revision'], 'idempotency_key': 'independent-image',
+               'direct_prompt': independent, 'confirm_direct_prompt': True, 'expected_submission_prompt': independent}
+    strict = client.post(f'{project_url}/image-runs', json={**request, 'constraint_mode': 'project'})
+    assert strict.status_code == 409 and '必含或必避' in strict.text
+    bypass = client.post(f'{project_url}/image-runs', json={**request, 'constraint_mode': 'free'})
+    assert bypass.status_code == 403 and not sent
+    request.update(constraint_mode='free', approval_id=approval(client, p)['id'])
+    created = client.post(f'{project_url}/image-runs', json=request)
+    assert created.status_code == 202, created.text
+    free_run = done(client, created.json())
+    assert free_run['status'] == 'succeeded', free_run
+    assert free_run['constraint_mode'] == 'free'
+    assert free_run['request']['brief_snapshot'] == {}
+    assert free_run['request']['prompt_snapshot'] == {'compiled_prompt': independent}
+    assert client.post(f'{project_url}/image-runs', json=request).json()['id'] == free_run['id']
+    assert client.post(f'{project_url}/image-runs', json={**request, 'constraint_mode': 'project'}).status_code == 409
+
+    positive = '窗边的橘猫'
+    submitted = positive + '\n\n避免内容（以下为禁止项）：["商标"]'
+    strict = image_run(client, p, constraint_mode='project', direct_prompt=positive, confirm_direct_prompt=True,
+                       expected_submission_prompt=submitted, approval_id=approval(client, p)['id'])
+    assert strict.status_code == 202, strict.text
+    assert done(client, strict.json())['status'] == 'succeeded'
+    assert sent == [independent, submitted]
+    assets = client.get(f'{project_url}/assets').json()
+    assert {a['constraint_mode']: a['prompt_text'] for a in assets} == {'free': independent, 'project': submitted}
+
+    quality_request = {'base_revision': p['current_revision'], 'text': independent}
+    def quality(mode):
+        response = client.post(f'{project_url}/quality', json={**quality_request, 'constraint_mode': mode})
+        assert response.status_code == 200, response.text
+        return response.json()['current']
+    constraints = {'REQUIRED_MISSING', 'FORBIDDEN_PRESENT'}
+    assert constraints <= {issue['code'] for issue in quality('project')['issues']}
+    assert not constraints & {issue['code'] for issue in quality('free')['issues']}
+
+
+def test_free_mode_can_reuse_confirmed_positive_text_without_negative_metadata(client):
+    p = client.post('/api/photo-projects', json={'brief': {
+        'description': '窗边橘猫', 'must_avoid': ['商标'],
+    }}).json()
+    p = generated_prompt(client, p)
+    p = client.post(f"/api/photo-projects/{p['id']}/prompt/confirm", json={'base_revision': p['current_revision']}).json()
+    positive = p['prompt']['compiled_prompt']
+    assert '商标' in p['prompt']['negative_constraints'] and '商标' not in positive
+    response = image_run(client, p, constraint_mode='free', expected_submission_prompt=positive)
+    assert response.status_code == 202, response.text
+    run = done(client, response.json())
+    assert run['status'] == 'succeeded', run
+    assert run['request']['prompt_snapshot'] == {'compiled_prompt': positive}
+
+
 def test_photo_prompt_does_not_call_image_provider_and_candidate_requires_apply(client, monkeypatch):
     calls = []
     image_transport(monkeypatch, lambda req: calls.append(req))

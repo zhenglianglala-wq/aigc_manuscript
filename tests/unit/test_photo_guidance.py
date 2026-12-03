@@ -30,29 +30,21 @@ def test_explicit_medium_in_brief_or_edit_overrides_default_routing():
     assert any('采用写实摄影时' in c for c in scene_guidance(brief('写实照片，不要动漫'))['checks'])
 
 
-def test_compilation_cleans_boundaries_without_changing_title_or_style():
+def test_compilation_keeps_written_body_without_flattening_the_fields():
     b=brief('纯色背景，浅景深，标题“春日来信”')
     p=make_prompt(b)
     p.update(subject='一杯拿铁。',environment='纯色背景。',camera='浅景深。',
-             details='标题准确为“春日来信”。')
-    result=compile_photo_prompt(p,b)
-    assert '。。' not in result['compiled_prompt']
+             details='标题准确为“春日来信”。',compiled_prompt='浅景深把一杯拿铁与纯色背景分开，标题写作“春日来信”。')
+    result=compile_photo_prompt(p,b,'openai-compatible')
     for field in ('subject','environment','camera','details'):
         assert result[field]==p[field]
-    assert '纯色背景。' in result['compiled_prompt']
-    assert '浅景深。' in result['compiled_prompt']
-    assert '标题准确为“春日来信”。' in result['compiled_prompt']
+    assert result['compiled_prompt']==p['compiled_prompt']
 
 
-def test_compiler_preserves_action_and_distinct_repeated_spatial_constraints():
+def test_fixture_body_retains_explicit_action():
     b=brief('跃步瞬间双脚离地，右手撑伞')
-    p=make_prompt(b)
-    p.update(subject=b['description'],composition='苹果在左，杯子在右',
-             details='苹果在左，笔记本在右')
-    result=compile_photo_prompt(p,b)['compiled_prompt']
+    result=compile_photo_prompt(make_prompt(b),b,'fixture')['compiled_prompt']
     assert b['description'] in result
-    assert '苹果在左，杯子在右' in result
-    assert '苹果在左，笔记本在右' in result
 
 
 def test_detail_policy_preserves_explicit_choices_and_limits_optional_additions():

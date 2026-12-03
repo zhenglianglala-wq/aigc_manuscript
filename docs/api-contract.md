@@ -16,6 +16,8 @@ GET `/projects/{id}/checks`: `{issues:[],valid:true}`. GET exports `?format=json
 
 分镜润色任务须提交 `shot_id`。任务使用已应用版本中该分镜的逐秒六字段、关联故事设定和项目约束，返回一组图片首帧 Prompt 与完整视频 Prompt。真实调用使用项目文字模型批准。先在候选中预览，应用后写入 `document.prompt_polishes[shot_id]`，存储 `image_prompt`、`video_prompt`、`mode`、`model` 和 `source_fingerprint`。改动该分镜的输入会使旧润色结果退出当前版本。Markdown、JSON 和 CSV 可导出当前已应用的润色结果，含润色结果的 CSV 增加 `image_prompt`、`video_prompt` 和 `polish_mode` 列。
 
+新编译的分镜规则 Prompt 和新润色的视频 Prompt 都包含连续运镜要求。逐秒时间码标记动作进度，镜头速度与位置跨秒承接，保留剧本的定镜、停顿和切镜，并根据生成工具能力请求原生高帧率和不同的中间帧。图片首帧 Prompt 保持静态描述。旧规则版本仍可检查和导出。
+
 ## Conversation and memory
 GET/POST `/projects/{id}/conversations`; POST `{title:"讨论"}`. Returns `{id,project_id,title,created_at}`. GET `/conversations/{id}/messages` array `{id,conversation_id,project_id,role,content,references:[],created_at,run_id}`.
 POST messages `{content:"...",idempotency_key:"unique",references:[{type:"beat",id:"0"}],intent:"chat"|"rewrite",start_second:0,end_second:5,approval_id:null}` -> Run; user message stored immediately. Rewrite intent produces candidate; chat only reply. References types `beat`, `shot`, `revision`, `message` checked against project. DELETE message/conversation invalidates dependent context and memory sources.

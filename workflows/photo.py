@@ -1,7 +1,7 @@
 import asyncio,time
 from pathlib import Path
 from backend.store import now,uid,DomainError
-from backend.photo_schemas import PhotoPrompt
+from backend.photo_schemas import PhotoPromptOutput
 from agents.photo_fixture import make_prompt,placeholder
 from tools.model import complete
 from tools.prompt_quality import DIRECTIONS,photo_quality
@@ -12,16 +12,19 @@ from backend.storage import check_data_capacity
 
 PROMPT_FIELDS=('subject','environment','composition','lighting','camera','style','color','mood','details')
 def compile_photo_prompt(prompt,brief,mode=None):
-    p=PhotoPrompt.model_validate(prompt).model_dump()
-    if mode:p['generation_mode']=mode
-    # Keep field order and all wording; normalize only boundary punctuation.
-    parts=[p[key].strip().rstrip('。；; \n\r') for key in PROMPT_FIELDS if p[key].strip()]
-    p['compiled_prompt']='。'.join(part for part in parts if part)+'。'
+    if mode:
+        p=PhotoPromptOutput.model_validate(prompt).model_dump()
+        p.update(generation_mode=mode,compiled_prompt_stale=False)
+    else:
+        # Older revisions may hold longer text assembled from separate fields.
+        p=dict(prompt)
     p['negative_constraints']=list(dict.fromkeys(p['negative_constraints']+brief['must_avoid']))
     return p
 
 def check_photo_prompt(prompt,brief):
     issues=[];text=prompt['compiled_prompt']
+    if prompt.get('compiled_prompt_stale'):
+        issues.append({'code':'PROMPT_BODY_STALE','message':'摄影要素已修改，请同步更新 Prompt 正文'})
     for value in brief['must_include']:
         if value not in text:issues.append({'code':'MUST_INCLUDE','message':'缺少必须内容：'+value})
     for value in brief['must_avoid']:
@@ -41,7 +44,7 @@ async def execute_photo(store,run_id,config):
         if run['kind']=='photo_prompt':
             if config['mode']=='fixture':prompt=compile_photo_prompt(make_prompt(brief,request.get('instruction',''),request.get('creative_direction','faithful')),brief,'fixture')
             else:
-                payload={'task':'photo_prompt','creative_direction':DIRECTIONS[request.get('creative_direction','faithful')],'brief':brief,'current_prompt':request.get('prompt_snapshot'),'instruction':request.get('instruction',''),'writing_diagnosis':photo_quality(brief,request.get('prompt_snapshot')),'output_schema':PhotoPrompt.model_json_schema(),'rules':'只生成照片Prompt JSON，不生成图片。保留用户明确事实，构图和光线选择须一致，补充内容逐项记入assumptions，禁止内容只存元数据。confirmed必须false。' }
+                payload={'task':'photo_prompt','creative_direction':DIRECTIONS[request.get('creative_direction','faithful')],'brief':brief,'current_prompt':request.get('prompt_snapshot'),'instruction':request.get('instruction',''),'writing_diagnosis':photo_quality(brief,request.get('prompt_snapshot')),'output_schema':PhotoPromptOutput.model_json_schema(),'rules':'只生成照片Prompt JSON，不生成图片。compiled_prompt 必须写成一段完整的摄影描述，以主体和视角起笔，把空间位置、光影、色彩与材质自然融进同一画面。每个关键事实只写一次，保留明确必含词、标题原文、主体数量与位置。结构化字段用于核查，禁止项只存 negative_constraints。补充选择记入 assumptions，confirmed 必须 false。' }
                 payload['style_references']=run.get('style_references_snapshot',[])
                 payload['scene_guidance']=scene_guidance(brief,request.get('creative_direction','faithful'),request.get('instruction',''))
                 with store.tx():
@@ -76,6 +79,7 @@ async def execute_photo(store,run_id,config):
                 check_data_capacity(store,len(raw))
                 path.write_bytes(raw)
                 asset={'id':id,'run_id':run.get('recovery_of',run['id']),'recovery_run_id':run['id'] if run.get('recovery_of') else None,'photo_project_id':run['photo_project_id'],'prompt_revision':None if request.get('prompt_source')=='direct' else run['base_revision'],'prompt_source':request.get('prompt_source','project'),'source_project_revision':run['base_revision'],'prompt_text':frozen_image_prompt(request),'mode':config['mode'],'label':'离线占位图，非 AI 照片' if config['mode']=='fixture' else '外部图片模型生成','size':config['size'],'model':config['model'],'settings_snapshot':{k:v for k,v in config.items() if k not in ('key_present','paid_calls_enabled')},'mime_type':mime,'width':width,'height':height,'created_at':now(),'filename':filename,'preview_url':f'/api/photo-assets/{id}/preview','download_url':f'/api/photo-assets/{id}/download'}
+                asset['constraint_mode'] = request.get('constraint_mode', 'project')
                 store.put('photo_asset',asset)
                 if run.get('recovery_of'):
                     original=store.get('run',run['recovery_of']);original['recovered_asset_id']=id;original['recovery_run_id']=run['id'];store.put('run',original)
