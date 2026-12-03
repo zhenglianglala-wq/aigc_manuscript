@@ -8,6 +8,8 @@ import httpx
 import pytest
 
 from tests.api.test_workflows import apply, project, run, terminal
+from tools.prompt_polish import polish_source
+from tools.video_motion import motion_suffix
 
 
 def two_shot_project(client, **brief_changes):
@@ -71,13 +73,15 @@ def text_transport(client, monkeypatch, source, response_body, *, max_calls=2):
     return approved.json()['id'], requests
 
 
-def test_polish_sends_six_fields_to_one_text_call_and_applies_both_prompts(client, monkeypatch):
+def test_polish_sends_compact_shot_changes_and_applies_both_prompts(client, monkeypatch):
     source = two_shot_project(client)
     start = {'visual': '首秒的旧站台灯', 'action': '首秒扣住信箱门', 'camera': '首秒齐腰机位',
              'dialogue': '首秒说还没到站', 'sound': '首秒的风声掠过', 'continuity': '首秒保持左手扶门'}
     end = {'visual': '尾秒看见绿色信封', 'action': '尾秒打开信箱门', 'camera': '尾秒稳在近景',
            'dialogue': '尾秒说找到了', 'sound': '尾秒的金属门轻响', 'continuity': '尾秒切前留半拍'}
     source = edit_second(client, source, 0, **start)
+    source = edit_second(client, source, 1, **start)
+    source = edit_second(client, source, 2, **{**start, 'continuity': ''})
     source = edit_second(client, source, 4, **end)
     source = edit_second(client, source, 5, visual='第六秒属于另一个镜头的唯一标记')
     shot_id = source['document']['shots'][0]['id']
@@ -103,15 +107,22 @@ def test_polish_sends_six_fields_to_one_text_call_and_applies_both_prompts(clien
     assert provider_body['response_format'] == {'type': 'json_object'}
     model_input = json.loads(provider_body['messages'][-1]['content'])
     model_source = model_input['source']
-    assert '前后景视差' in model_input['motion_requirements']
-    assert '原生 24 fps' in model_input['motion_requirements']
-    selected_beats = model_source['beats']
-    assert [beat['start_second'] for beat in selected_beats] == list(range(5))
-    for actual, expected in zip(selected_beats, source['document']['beats'][:5], strict=True):
-        assert {field: actual[field] for field in start} == {field: expected[field] for field in start}
-    assert model_source['story']['synopsis'] == source['document']['story']['synopsis']
+    assert set(model_input) == {'task', 'source'}
+    assert '一条连续运镜轨迹' in provider_body['messages'][0]['content']
+    assert model_source['duration_seconds'] == 5
+    selected_beats = {beat['second']: beat for beat in model_source['beats']}
+    assert {field: selected_beats[0][field] for field in start} == start
+    for field in ('visual', 'camera', 'continuity', 'character_ids', 'scene_id'):
+        assert field not in selected_beats[1]
+    for field in ('action', 'dialogue', 'sound'):
+        assert selected_beats[1][field] == start[field] == selected_beats[2][field]
+    assert selected_beats[2]['continuity'] == ''
+    assert {field: selected_beats[4][field] for field in end} == end
+    assert set(model_source['story']) == {'characters', 'scenes'}
     assert model_source['story']['characters'][0]['description'] == source['document']['story']['characters'][0]['description']
     assert '第六秒属于另一个镜头的唯一标记' not in json.dumps(model_source, ensure_ascii=False)
+    full = polish_source(source['document'], source['brief'], shot_id)
+    assert len(json.dumps(model_source, ensure_ascii=False).encode()) < len(json.dumps(full, ensure_ascii=False).encode())
 
     assert client.get(endpoint).json() == source
     proposal = next(item for item in client.get(f'{endpoint}/proposals').json()
@@ -123,7 +134,8 @@ def test_polish_sends_six_fields_to_one_text_call_and_applies_both_prompts(clien
     assert proposal['document']['shots'] == source['document']['shots']
     saved_prompts = proposal['document']['prompt_polishes'][shot_id]
     assert saved_prompts['image_prompt'] == prompts['image_prompt']
-    assert saved_prompts['video_prompt'] == prompts['video_prompt'] + '\n\n' + model_input['motion_requirements']
+    assert saved_prompts['video_prompt'] == prompts['video_prompt'] + motion_suffix(source['brief'], compact=True)
+    assert '原生 24 fps' in saved_prompts['video_prompt']
     assert saved_prompts['mode'] == 'openai-compatible'
     assert saved_prompts['model'] == 'mock-text-polish'
     assert saved_prompts['source_fingerprint']

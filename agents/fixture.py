@@ -55,15 +55,15 @@ def polish_prompts(source):
     first = source['beats'][0]
     visual = first['visual'].rstrip('。')
     brief = source['brief']
-    shot = source['shot']
     image = f"{brief.get('aspect_ratio', '16:9')}，{brief.get('style', '电影感')}。开场定格在{visual}。"
     lines = []
     for beat in source['beats']:
-        start = beat['start_second'] - shot['start_second']
-        end = beat['end_second'] - shot['start_second']
-        fields = [beat[key].rstrip('。') for key in ('visual','action','camera','dialogue','sound','continuity') if beat[key]]
-        lines.append(f"{start}–{end} 秒：" + '。'.join(fields) + '。')
-    return {'image_prompt': image, 'video_prompt': image.replace('开场定格在', '开场呈现', 1) + '\n' + '\n'.join(lines)}
+        fields = [key for key in ('visual','action','camera','dialogue','sound','continuity')
+                  if beat.get(key) and (key != 'visual' or beat['second'] != 0)]
+        if fields:
+            lines.append(f"{beat['second']} 秒：" + '；'.join(beat[key] for key in fields))
+    video = f"全程 {source['duration_seconds']} 秒。开场呈现{visual}。"
+    return {'image_prompt': image, 'video_prompt': '\n'.join([video, *lines])}
 
 def extract(scan):
     """Deterministic extraction sample: short user messages become preference

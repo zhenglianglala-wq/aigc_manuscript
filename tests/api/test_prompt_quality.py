@@ -1,3 +1,7 @@
+import json
+
+import httpx
+
 from test_photos import new_photo,done,confirmed,image_run
 
 
@@ -67,11 +71,15 @@ def test_real_prompt_workflow_passes_scene_guidance_without_extra_calls(client,m
     p=new_photo(client,'方形摄影海报，纯色背景与浅景深，标题准确为“春日来信”')
     calls=[]
     written='在纯色背景前，以浅景深拍下方形海报的主体，画面上清楚写着“春日来信”。'
-    async def capture(store,run,config,approval_id,payload,**kwargs):
-        calls.append(payload)
-        return {**make_prompt(payload['brief']),'compiled_prompt':written}
+    original = httpx.AsyncClient
+    def capture(request):
+        assert request.url.path == '/v1/chat/completions'
+        body = json.loads(request.content)
+        calls.append(body)
+        reply = {**make_prompt(p['brief']), 'compiled_prompt': written}
+        return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps(reply, ensure_ascii=False)}}]})
     async def forbidden(*args,**kwargs):raise AssertionError('Prompt writing cannot generate images')
-    monkeypatch.setattr('workflows.photo.complete',capture)
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: original(transport=httpx.MockTransport(capture), **kwargs))
     monkeypatch.setattr('workflows.photo.generate_image',forbidden)
     monkeypatch.setenv('LLM_API_KEY','test-placeholder')
     monkeypatch.setenv('PAID_CALLS_ENABLED','true')
@@ -81,16 +89,18 @@ def test_real_prompt_workflow_passes_scene_guidance_without_extra_calls(client,m
     assert response.status_code==202
     run=done(client,response.json())
     assert run['status']=='succeeded' and len(calls)==1
-    assert 'typography' in calls[0]['scene_guidance']['profiles']
-    assert calls[0]['scene_guidance']['physics']['medium']=='photo'
-    assert calls[0]['scene_guidance']['physics']['verification_status']=='not_visually_verified'
-    assert run['request']['writing_guidance_snapshot']==calls[0]['scene_guidance']
-    assert calls[0]['brief']==p['brief']
-    assert calls[0]['current_prompt'] is None
-    assert 'compiled_prompt' in calls[0]['output_schema']['required']
+    payload = json.loads(calls[0]['messages'][-1]['content'])
+    snapshot = run['request']['writing_guidance_snapshot']
+    assert 'typography' in snapshot['profiles']
+    assert snapshot['physics']['verification_status'] == 'not_visually_verified'
+    assert any('准确文字逐字保留' in check for check in payload['scene_guidance']['checks'])
+    assert 'physics' not in payload['scene_guidance'] and 'writing_diagnosis' not in payload
+    assert payload['brief'] == p['brief']
+    assert 'current_prompt' not in payload
+    assert 'compiled_prompt' in payload['output_schema']['required_text']
     repeat=client.post(f"/api/photo-projects/{p['id']}/prompt-runs",json={'base_revision':1,'idempotency_key':'scene-guidance','approval_id':ap['id']})
     assert repeat.status_code==202 and repeat.json()['id']==run['id'] and len(calls)==1
-    assert repeat.json()['request']['writing_guidance_snapshot']==calls[0]['scene_guidance']
+    assert repeat.json()['request']['writing_guidance_snapshot'] == snapshot
     assert client.get(f"/api/photo-projects/{p['id']}").json()==p
     assert client.get(f"/api/photo-projects/{p['id']}/assets").json()==[]
     proposal=client.get(f"/api/photo-projects/{p['id']}/proposals").json()[0]

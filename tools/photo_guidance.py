@@ -3,6 +3,14 @@ import re
 from tools.physics_guidance import physics_guidance
 
 VERSION = '1.2'
+GENERAL_CHECKS = (
+    '显式光线、媒介、景深和构图优先；不能用更写实为由改掉柔光或风格。硬约束冲突时标记待确认，不声称已同时满足。',
+    '先保留明确事实、数量、左右关系、准确文字和禁止项；补充建议不能覆盖这些要求。',
+    '每个字段只承担一个职责，同一事实不用在多个字段反复展开；未要求的背景、配色、景深不写成硬性限制。',
+    '没有用户依据时不新增人物、品牌、文案或情节；环境生活感可来自已有空间的结构、纹理与使用痕迹。',
+    '新增选择写入assumptions，并与正向字段保持一致；assumptions不是额外Prompt，也不能包含相反方案。',
+)
+DIRECTION_CHECK = '商业方向突出产品可读性；忠实方向保留原场景。产品不默认等于广告大片，风格化媒介也不强制摄影纹理。'
 
 
 def scene_guidance(brief, direction='faithful', instruction=''):
@@ -20,13 +28,7 @@ def scene_guidance(brief, direction='faithful', instruction=''):
         'framing': '未要求裁切时，保留识别主要动作与支撑关系所需的主体轮廓；特写、局部与裁切要求优先。',
         'separation': '机制选择与检查问题留在指导元数据；最终Prompt只写可见画面，不堆叠定律名称、推理或全部示例。',
     }
-    checks = [
-        '显式光线、媒介、景深和构图优先；不能用更写实为由改掉柔光或风格。硬约束冲突时标记待确认，不声称已同时满足。',
-        '先保留明确事实、数量、左右关系、准确文字和禁止项；补充建议不能覆盖这些要求。',
-        '每个字段只承担一个职责，同一事实不用在多个字段反复展开；未要求的背景、配色、景深不写成硬性限制。',
-        '没有用户依据时不新增人物、品牌、文案或情节；环境生活感可来自已有空间的结构、纹理与使用痕迹。',
-        '新增选择写入assumptions，并与正向字段保持一致；assumptions不是额外Prompt，也不能包含相反方案。',
-    ]
+    checks = list(GENERAL_CHECKS)
     profiles = []
     if not stylized:
         checks.append('采用写实摄影时，用主光方向、接触阴影、材质反射和空间尺度描述真实感；不要默认低饱和、纯色背景或浅景深。清晰环境与主体突出可以并存，明确要求虚化时仍须遵从。')
@@ -48,8 +50,15 @@ def scene_guidance(brief, direction='faithful', instruction=''):
     if re.search(r'夜|霓虹|雨|night|neon', text, re.I):
         profiles.append('night')
         checks.append('区分现场灯源、主体受光和湿地反射；保留可辨的建筑与路面层次，不把所有背景都化成霓虹光斑。只在用户要求的媒介内增强细节，不把写实默认改成动漫。')
-    checks.append('商业方向突出产品可读性；忠实方向保留原场景。产品不默认等于广告大片，风格化媒介也不强制摄影纹理。')
+    checks.append(DIRECTION_CHECK)
     return {'version': VERSION, 'direction': direction, 'profiles': profiles, 'checks': checks,
             'detail_policy':detail_policy,
             'physics':physics_guidance(brief,'photo',instruction),
             'scope': '写作指导，非视觉验证；不得推断图像质量或自动保存用户偏好。'}
+
+
+def photo_model_guidance(guidance):
+    """Use applicable writing checks and physical cues without report metadata."""
+    checks = [check for check in guidance['checks'] if check not in GENERAL_CHECKS and check != DIRECTION_CHECK]
+    cues = [mechanism['write'] for mechanism in guidance['physics']['mechanisms']]
+    return {key: values for key, values in (('checks', checks), ('physical_cues', cues)) if values}

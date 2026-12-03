@@ -48,7 +48,7 @@ POST photo-approvals accepts optional `expected_model_binding`, exactly the mode
 
 ## Writing quality and result feedback (2026-10-15)
 
-Photo prompt run accepts creative_direction: faithful (default), cinematic, commercial. This remains a separate text task requiring its own approval in real mode. Schema adds optional/defaulted creative_direction and assumptions (max16, each max600 characters); compilation never appends assumption notes to the positive Prompt. Candidates retain direction and diagnostic report. Old records remain readable.
+Photo prompt run accepts creative_direction: faithful (default), cinematic, commercial. This remains a separate text task requiring its own approval in real mode. Schema adds optional/defaulted creative_direction and assumptions (max16, each max600 characters); compilation never appends assumption notes to the positive Prompt. Candidates retain direction and the local diagnostic report. The text model receives the brief, current instruction and current Prompt body, with changed photography fields when the body needs review. Selected reference descriptions are deduplicated and the model receives only applicable scene checks and visible physical cues. The complete guidance remains in the run snapshot.
 
 POST /api/photo-projects/{id}/quality: {base_revision,constraint_mode?:"project"|"free",text?:string,baseline?:string}, text/baseline 1–16000 characters. Project checks use the supplied text or saved Prompt/brief. Free checks use supplied text and general writing rules. Returns version, current/baseline evidence and advice, no aesthetic score or winner. Version mismatch409. Local read-only computation, no model call or approval consumed.
 

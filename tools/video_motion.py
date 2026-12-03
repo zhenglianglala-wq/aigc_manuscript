@@ -10,10 +10,16 @@ MOTION_RULES_EN = (
     'Carry direction, position and speed across beat boundaries with natural parallax. Keep camera and subject motion coherent independently. Preserve scripted holds, static shots, impacts and explicit cuts.',
     'Keep the planned duration. Prefer native 24 fps or higher with distinct intermediate frames. Avoid repeated frames, freeze-and-jump motion and restarts. For GIF, use the highest frame count the tool supports.',
 )
+POLISH_MOTION_ZH = ('优先原生 24 fps 或更高。', '镜头与主体跨帧连续，使用足量不同的中间帧。')
+POLISH_MOTION_EN = ('Prefer native 24 fps or higher.', 'Keep camera and subject motion continuous across distinct intermediate frames.')
 
 
-def motion_suffix(brief):
+def motion_suffix(brief, *, compact=False):
     """Keep boilerplate out of any user-specified literal exclusions."""
-    rules = MOTION_RULES_ZH if (brief.get('language') or 'zh').lower().startswith('zh') else MOTION_RULES_EN
+    chinese = (brief.get('language') or 'zh').lower().startswith('zh')
+    if compact:
+        rules = POLISH_MOTION_ZH if chinese else POLISH_MOTION_EN
+    else:
+        rules = MOTION_RULES_ZH if chinese else MOTION_RULES_EN
     allowed = [rule for rule in rules if not any(term in rule for term in brief.get('must_avoid', []))]
     return '\n\n' + ' '.join(allowed) if allowed else ''

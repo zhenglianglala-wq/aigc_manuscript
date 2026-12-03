@@ -14,7 +14,7 @@ POST `/api/projects/{id}/runs`: `{kind:"expand"|"timeline"|"rewrite"|"check"|"pr
 Expansion/timeline/rewrite produce candidate, never silently apply. GET `/projects/{id}/proposals` array: `{id,project_id,base_revision,kind,status:"pending",document,diff,issues,created_at}`. POST `/api/proposals/{id}/apply` `{base_revision:N}` returns Project; reject stale base with 409. POST `/dismiss` empty object returns Proposal.
 GET `/projects/{id}/checks`: `{issues:[],valid:true}`. GET exports `?format=json|markdown|csv` attachment, rejects incomplete timeline. Check run succeeds with result checks; no proposal.
 
-分镜润色任务须提交 `shot_id`。任务使用已应用版本中该分镜的逐秒六字段、关联故事设定和项目约束，返回一组图片首帧 Prompt 与完整视频 Prompt。真实调用使用项目文字模型批准。先在候选中预览，应用后写入 `document.prompt_polishes[shot_id]`，存储 `image_prompt`、`video_prompt`、`mode`、`model` 和 `source_fingerprint`。改动该分镜的输入会使旧润色结果退出当前版本。Markdown、JSON 和 CSV 可导出当前已应用的润色结果，含润色结果的 CSV 增加 `image_prompt`、`video_prompt` 和 `polish_mode` 列。
+分镜润色任务须提交 `shot_id`。任务依据该分镜的逐秒六字段、关联人物与场景以及项目约束，返回首帧图片 Prompt 与视频 Prompt。发给文字模型的时间码从镜头起点计时，画面、机位与衔接只发变化，动作、对白与声音仍逐次传入。真实调用使用项目文字模型批准。先在候选中预览，应用后写入 `document.prompt_polishes[shot_id]`，存储 `image_prompt`、`video_prompt`、`mode`、`model` 和 `source_fingerprint`。改动该分镜的输入会使旧润色结果退出当前版本。Markdown、JSON 和 CSV 可导出当前已应用的润色结果，含润色结果的 CSV 增加 `image_prompt`、`video_prompt` 和 `polish_mode` 列。
 
 新编译的分镜规则 Prompt 和新润色的视频 Prompt 都包含连续运镜要求。逐秒时间码标记动作进度，镜头速度与位置跨秒承接，保留剧本的定镜、停顿和切镜，并根据生成工具能力请求原生高帧率和不同的中间帧。图片首帧 Prompt 保持静态描述。旧规则版本仍可检查和导出。
 

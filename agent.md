@@ -35,7 +35,7 @@
 
 Prompt质量：tools/prompt_quality.py只做有原文依据的启发式检查，不输出美学总分或模型胜率。优化方向及assumptions保存创作来源；诊断不改稿、不调用模型。photo_feedback按资产冻结来源，项目删除时同步清理。动作优先视频适配1.2须保留全部后续动作，不能回退为只取首秒。对照实验方案和未实现边界见docs/prompt-quality.md。
 
-tools/photo_guidance.py按当前简介、媒介和修改指令提供本地场景写作检查项，workflows/photo.py将版本化writing_guidance_snapshot存入任务并交给原有文字调用；不引入额外模型调用，不改写用户的硬约束或直接生图Prompt，不自动学习全局偏好。照片人工对照与改进说明见docs/photo-prompt-improvements.md。
+tools/photo_guidance.py按当前简介、媒介和修改指令提供本地场景写作检查项，workflows/photo.py将完整的版本化writing_guidance_snapshot存入任务，文字调用仅接收匹配场景的写作提示及可见物理线索；不引入额外模型调用，不改写用户的硬约束或直接生图Prompt，不自动学习全局偏好。照片人工对照与改进说明见docs/photo-prompt-improvements.md。
 
 prompts/physics.json与tools/physics_guidance.py提供照片/视频共用的物理机制写作指导和人工核查问题，不执行仿真、不读图片、不输出物理通过分。视频指导快照必须放任务顶层，不能改写用于幂等比较的request。动作优先适配1.2保留每秒连续性，不能强制碰撞/急停平滑。研究与输入输出边界见docs/physics-grounded-prompts.md。
 

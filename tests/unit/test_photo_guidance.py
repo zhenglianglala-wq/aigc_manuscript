@@ -1,6 +1,6 @@
 from agents.photo_fixture import make_prompt
 from tools.photo_guidance import scene_guidance
-from workflows.photo import compile_photo_prompt
+from workflows.photo import compile_photo_prompt, photo_model_payload
 
 
 def brief(description, style='写实摄影'):
@@ -57,3 +57,25 @@ def test_detail_policy_preserves_explicit_choices_and_limits_optional_additions(
     assert '裁切要求优先' in g['detail_policy']['framing']
     assert any('柔光' in c for c in g['checks'])
     assert b['description'].endswith('桌面留白')
+
+
+def test_photo_payload_keeps_constraints_and_current_edits_without_duplicate_reference_text():
+    b = brief('成年女子跃步，双脚离地，右手撑伞')
+    b.update(must_include=['右手撑伞'], must_avoid=['商标'])
+    current = make_prompt(b)
+    current.update(compiled_prompt='右手撑伞的成年女子跃过积水，画面左侧留白。',
+                   lighting='柔和侧光', negative_constraints=['商标', '文字'])
+    request = {'brief_snapshot': b, 'prompt_snapshot': current, 'instruction': '保留左侧留白'}
+    refs = [{'id': 'ref-a', 'name': '参考图甲', 'features': {'style': '低饱和', 'lighting': '柔和背光'}},
+            {'id': 'ref-b', 'name': '参考图乙', 'features': {'style': '低饱和', 'lighting': '从左侧入光'}}]
+    guidance = scene_guidance(b)
+    payload = photo_model_payload(request, refs, guidance)
+    assert payload['brief'] == b
+    assert payload['instruction'] == request['instruction']
+    assert payload['current_prompt'] == {'compiled_prompt': current['compiled_prompt'], 'negative_constraints': ['文字']}
+    assert payload['style_references'] == {'style': ['低饱和'], 'lighting': ['柔和背光', '从左侧入光']}
+    assert payload['scene_guidance']['physical_cues'] == [item['write'] for item in guidance['physics']['mechanisms']]
+    current['compiled_prompt_stale'] = True
+    edited = photo_model_payload(request, refs, guidance)['current_prompt']
+    assert edited['compiled_prompt'] == current['compiled_prompt']
+    assert edited['changes_to_review']['lighting'] == current['lighting']

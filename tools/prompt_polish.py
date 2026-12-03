@@ -9,6 +9,8 @@ from tools.video_motion import motion_suffix
 BEAT_FIELDS = ('start_second', 'end_second', 'visual', 'action', 'camera', 'dialogue',
                'sound', 'continuity', 'character_ids', 'scene_id')
 BRIEF_FIELDS = ('style', 'aspect_ratio', 'language', 'must_include', 'must_avoid', 'prompt_profile')
+SHOT_STATE_FIELDS = ('visual', 'camera', 'continuity', 'character_ids', 'scene_id')
+SHOT_EVENT_FIELDS = ('action', 'dialogue', 'sound')
 
 
 def polish_source(document, brief, shot_id):
@@ -47,6 +49,25 @@ def prune_polished_prompts(document, brief):
         document['prompt_polishes'] = current
 
 
+def polish_model_source(source):
+    """Send relative shot changes. The full source still governs revision matching."""
+    start = source['shot']['start_second']
+    state = {}
+    beats = []
+    for beat in source['beats']:
+        changes = {field: beat[field] for field in SHOT_STATE_FIELDS if beat[field] != state.get(field)}
+        state.update(changes)
+        events = {field: beat[field] for field in SHOT_EVENT_FIELDS if beat[field]}
+        if changes or events:
+            beats.append({'second': beat['start_second'] - start, **changes, **events})
+    return {
+        'duration_seconds': source['shot']['end_second'] - start,
+        'story': {field: source['story'][field] for field in ('characters', 'scenes')},
+        'brief': {field: value for field, value in source['brief'].items() if value},
+        'beats': beats,
+    }
+
+
 def assemble_polished_prompts(output, source, mode, model):
     try:
         prompts = PolishedPrompts.model_validate(output).model_dump()
@@ -57,7 +78,7 @@ def assemble_polished_prompts(output, source, mode, model):
     exclusions = source['brief'].get('must_avoid', [])
     if any(term in prompt for prompt in prompts.values() for term in exclusions):
         raise DomainError('MODEL_OUTPUT_INVALID', '润色正文包含项目禁止项，请重新生成', 422)
-    prompts['video_prompt'] += motion_suffix(source['brief'])
+    prompts['video_prompt'] += motion_suffix(source['brief'], compact=True)
     if exclusions:
         avoid_line = '\n\n避免内容：' + '、'.join(exclusions) + '。'
         prompts = {key: prompt + avoid_line for key, prompt in prompts.items()}

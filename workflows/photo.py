@@ -5,12 +5,52 @@ from backend.photo_schemas import PhotoPromptOutput
 from agents.photo_fixture import make_prompt,placeholder
 from tools.model import complete
 from tools.prompt_quality import DIRECTIONS,photo_quality
-from tools.photo_guidance import scene_guidance
+from tools.photo_guidance import photo_model_guidance,scene_guidance
 from tools.photo_submission import frozen_image_prompt
 from tools.photo_model import generate_image,recover_image_receipt
 from backend.storage import check_data_capacity
 
 PROMPT_FIELDS=('subject','environment','composition','lighting','camera','style','color','mood','details')
+
+PHOTO_MODEL_OUTPUT = {
+    'required_text': [field for field, spec in PhotoPromptOutput.model_fields.items() if spec.is_required()],
+    'optional_text': ['camera', 'style', 'details'],
+    'optional_text_lists': {'negative_constraints': '至多30条', 'assumptions': '至多16条，每条600字符以内'},
+}
+
+
+def photo_model_payload(request, references, guidance):
+    brief = request['brief_snapshot']
+    payload = {
+        'task': 'photo_prompt',
+        'brief': brief,
+        'creative_direction': DIRECTIONS[request.get('creative_direction', 'faithful')]['instruction'],
+        'output_schema': PHOTO_MODEL_OUTPUT,
+    }
+    if request.get('instruction'):
+        payload['instruction'] = request['instruction']
+    if current := request.get('prompt_snapshot'):
+        body = current.get('compiled_prompt')
+        prior = {'compiled_prompt': body} if body else {}
+        if current.get('compiled_prompt_stale') or not body:
+            prior['changes_to_review'] = {field: current[field] for field in PROMPT_FIELDS if current.get(field)}
+        additional_exclusions = [term for term in current.get('negative_constraints', []) if term not in brief['must_avoid']]
+        if additional_exclusions:
+            prior['negative_constraints'] = additional_exclusions
+        payload['current_prompt'] = prior
+    facets = {}
+    for reference in references:
+        for facet, text in reference['features'].items():
+            descriptions = facets.setdefault(facet, [])
+            if text not in descriptions:
+                descriptions.append(text)
+    if facets:
+        payload['style_references'] = facets
+    if model_guidance := photo_model_guidance(guidance):
+        payload['scene_guidance'] = model_guidance
+    return payload
+
+
 def compile_photo_prompt(prompt,brief,mode=None):
     if mode:
         p=PhotoPromptOutput.model_validate(prompt).model_dump()
@@ -44,12 +84,11 @@ async def execute_photo(store,run_id,config):
         if run['kind']=='photo_prompt':
             if config['mode']=='fixture':prompt=compile_photo_prompt(make_prompt(brief,request.get('instruction',''),request.get('creative_direction','faithful')),brief,'fixture')
             else:
-                payload={'task':'photo_prompt','creative_direction':DIRECTIONS[request.get('creative_direction','faithful')],'brief':brief,'current_prompt':request.get('prompt_snapshot'),'instruction':request.get('instruction',''),'writing_diagnosis':photo_quality(brief,request.get('prompt_snapshot')),'output_schema':PhotoPromptOutput.model_json_schema(),'rules':'只生成照片Prompt JSON，不生成图片。compiled_prompt 必须写成一段完整的摄影描述，以主体和视角起笔，把空间位置、光影、色彩与材质自然融进同一画面。每个关键事实只写一次，保留明确必含词、标题原文、主体数量与位置。结构化字段用于核查，禁止项只存 negative_constraints。补充选择记入 assumptions，confirmed 必须 false。' }
-                payload['style_references']=run.get('style_references_snapshot',[])
-                payload['scene_guidance']=scene_guidance(brief,request.get('creative_direction','faithful'),request.get('instruction',''))
+                guidance = scene_guidance(brief, request.get('creative_direction','faithful'), request.get('instruction',''))
+                payload = photo_model_payload(request, run.get('style_references_snapshot', []), guidance)
                 with store.tx():
                     current=store.get('run',run_id)
-                    current['request']['writing_guidance_snapshot']=payload['scene_guidance']
+                    current['request']['writing_guidance_snapshot']=guidance
                     store.put('run',current)
                 for repair in range(2):
                     try:

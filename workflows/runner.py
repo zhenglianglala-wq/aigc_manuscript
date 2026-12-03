@@ -5,8 +5,7 @@ from backend.schemas import Story,Beat
 from agents import fixture
 from tools.compiler import compile_document,check_document
 from tools.model import complete
-from tools.prompt_polish import assemble_polished_prompts, polish_source
-from tools.video_motion import motion_suffix
+from tools.prompt_polish import assemble_polished_prompts, polish_model_source, polish_source
 from tools.physics_guidance import physics_guidance
 from tools.performance_guidance import performance_guidance
 from memory.lifecycle import scan_messages,extract_candidates,create_evolution_proposals,type_of,memory_bucket
@@ -161,14 +160,13 @@ async def execute(store,run_id,settings):
         elif kind == 'prompt_polish':
             shot_id = req['shot_id']
             source = polish_source(doc, brief, shot_id)
+            model_source = polish_model_source(source)
             if mode == 'fixture':
-                generated = fixture.polish_prompts(source)
+                generated = fixture.polish_prompts(model_source)
             else:
                 generated = await complete(store, run, settings, req.get('approval_id'), {
                     'task': kind,
-                    'source': source,
-                    'motion_requirements': motion_suffix(source['brief']).strip(),
-                    'output_schema': {'image_prompt': 'string', 'video_prompt': 'string'},
+                    'source': model_source,
                 })
             with store.tx():
                 current = store.get('run', run_id)
