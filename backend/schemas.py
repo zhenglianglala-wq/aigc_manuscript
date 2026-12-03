@@ -1,5 +1,5 @@
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 class Strict(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
@@ -38,7 +38,7 @@ class ProfilePatch(Strict):
     default_aspect_ratio: Literal['16:9','9:16','1:1'] | None = None
     default_style: str | None = Field(default=None,min_length=1,max_length=200)
 class RunRequest(Strict):
-    kind: Literal['expand','timeline','rewrite','check','memory_extract','memory_evolve']
+    kind: Literal['expand','timeline','rewrite','check','memory_extract','memory_evolve','prompt_polish']
     base_revision: int = Field(ge=1)
     idempotency_key: str = Field(min_length=1,max_length=128)
     instruction: str = Field(default='',max_length=6000)
@@ -47,6 +47,16 @@ class RunRequest(Strict):
     end_second: int | None = Field(default=None,ge=1)
     locked_fields: list[Literal['visual','action','camera','dialogue','sound','continuity']] = Field(default_factory=list)
     approval_id: str | None = None
+    shot_id: str | None = Field(default=None,min_length=1,max_length=128)
+    @model_validator(mode='after')
+    def validate_shot(self):
+        if (self.kind == 'prompt_polish') != (self.shot_id is not None):
+            raise ValueError('分镜润色须指定 shot_id，其他任务无需此字段')
+        return self
+
+class PolishedPrompts(Strict):
+    image_prompt: str = Field(min_length=1, max_length=6000)
+    video_prompt: str = Field(min_length=1, max_length=10000)
 class BeatChanges(Strict):
     visual: str | None = Field(default=None,min_length=1,max_length=3000)
     action: str | None = Field(default=None,min_length=1,max_length=3000)

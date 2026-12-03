@@ -5,6 +5,7 @@ from backend.schemas import Story,Beat
 from agents import fixture
 from tools.compiler import compile_document,check_document
 from tools.model import complete
+from tools.prompt_polish import assemble_polished_prompts, polish_source
 from tools.physics_guidance import physics_guidance
 from tools.performance_guidance import performance_guidance
 from memory.lifecycle import scan_messages,extract_candidates,create_evolution_proposals,type_of,memory_bucket
@@ -113,6 +114,11 @@ def validate_output(doc,brief):
 def normalize_candidate(candidate,kind,doc,brief,req,mode):
     if not isinstance(candidate,dict):raise DomainError('MODEL_OUTPUT_INVALID','模型输出必须为 JSON 对象',422)
     candidate=deepcopy(candidate)
+    # Only a prompt-polish task can supply these texts. The compiler retains
+    # the previously applied prompts whose source facts still match.
+    candidate.pop('prompt_polishes', None)
+    if kind != 'expand' and doc.get('prompt_polishes'):
+        candidate['prompt_polishes'] = doc['prompt_polishes']
     if kind=='expand':
         candidate['beats']=[];candidate['shots']=[]
         if not isinstance(candidate.get('story'),dict):raise DomainError('MODEL_OUTPUT_INVALID','输出缺少 story 对象',422)
@@ -145,12 +151,33 @@ async def execute(store,run_id,settings):
                 current=store.get('run',run_id)
                 if current['status']=='cancelled':return
                 current['status']='validating';store.put('run',current)
-        else:
+        elif kind != 'prompt_polish':
             performance=performance_guidance(brief)
             with store.tx():
                 current=store.get('run',run_id);current['performance_guidance_snapshot']=performance;store.put('run',current)
         if kind=='check':result=check_document(doc,brief,True);candidate=None
         elif kind in MEMORY_KINDS:candidate=None
+        elif kind == 'prompt_polish':
+            shot_id = req['shot_id']
+            source = polish_source(doc, brief, shot_id)
+            if mode == 'fixture':
+                generated = fixture.polish_prompts(source)
+            else:
+                generated = await complete(store, run, settings, req.get('approval_id'), {
+                    'task': kind,
+                    'source': source,
+                    'output_schema': {'image_prompt': 'string', 'video_prompt': 'string'},
+                })
+            with store.tx():
+                current = store.get('run', run_id)
+                if current['status'] == 'cancelled':
+                    return
+                current['status'] = 'validating'
+                store.put('run', current)
+            pair = assemble_polished_prompts(generated, source, mode, settings['model'] if mode != 'fixture' else None)
+            candidate = doc
+            candidate.setdefault('prompt_polishes', {})[shot_id] = pair
+            result = {'shot_id': shot_id, 'valid': True, 'issues': []}
         else:
             if mode=='fixture':
                 if kind=='expand':candidate=fixture.expand(brief,req.get('instruction',''))
@@ -158,7 +185,7 @@ async def execute(store,run_id,settings):
                 elif kind=='rewrite':candidate=fixture.rewrite(brief,doc,req['start_second'],req['end_second'],req.get('instruction',''),req.get('locked_fields',[]))
                 else:candidate=None;reply=fixture.chat(req['content'],brief)
             else:
-                payload={'performance_guidance':performance,'task':kind,'brief':brief,'document':doc,'request':req,'context':ctx,'output_schema':'chat: {reply:string}; expand: {story:{title,synopsis,assumptions,characters:[{id,name,description}],scenes:[{id,name,description}],confirmed:false},beats:[]}; timeline/rewrite: {story:unchanged,beats:[{start_second,end_second,visual,action,camera,dialogue,sound,prompt,character_ids,scene_id,continuity}]}','required_seconds':brief['duration_seconds']}
+                payload={'performance_guidance':performance,'task':kind,'brief':brief,'document':{key: value for key, value in doc.items() if key != 'prompt_polishes'},'request':req,'context':ctx,'output_schema':'chat: {reply:string}; expand: {story:{title,synopsis,assumptions,characters:[{id,name,description}],scenes:[{id,name,description}],confirmed:false},beats:[]}; timeline/rewrite: {story:unchanged,beats:[{start_second,end_second,visual,action,camera,dialogue,sound,prompt,character_ids,scene_id,continuity}]}','required_seconds':brief['duration_seconds']}
                 if kind in ('expand','timeline','rewrite'):
                     payload['physics_guidance']=physics_guidance(brief,'video',req.get('instruction',''),doc)
                     with store.tx():
@@ -197,7 +224,10 @@ async def execute(store,run_id,settings):
             if candidate is not None:
                 proposal_id=uid();old=revision['document']
                 changed=[b['start_second'] for i,b in enumerate(candidate['beats']) if i>=len(old.get('beats',[])) or b!=old['beats'][i]]
-                store.put('proposal',{'id':proposal_id,'project_id':p['id'],'base_revision':run['base_revision'],'kind':kind,'status':'pending','document':candidate,'diff':{'story_changed':candidate.get('story')!=old.get('story'),'changed_seconds':changed},'issues':result['issues'],'created_at':now(),'run_id':run_id})
+                diff = {'story_changed':candidate.get('story')!=old.get('story'),'changed_seconds':changed}
+                if kind == 'prompt_polish':
+                    diff['polished_shot_id'] = req['shot_id']
+                store.put('proposal',{'id':proposal_id,'project_id':p['id'],'base_revision':run['base_revision'],'kind':kind,'status':'pending','document':candidate,'diff':diff,'issues':result['issues'],'created_at':now(),'run_id':run_id})
             if outcome is not None:result=memory_commit(store,p,run,outcome)
             if run.get('conversation_id'):
                 content=reply or ('已生成修改候选，请查看差异后应用。' if proposal_id else '检查完成。')

@@ -2,9 +2,10 @@ export type Brief = { description: string; duration_seconds: number; aspect_rati
 export type Story = { title: string; synopsis: string; assumptions: string[]; characters: {id:string;name:string;description:string}[]; scenes:{id:string;name:string;description:string}[]; confirmed:boolean };
 export type Beat = { start_second:number; end_second:number; visual:string; action:string; camera:string; dialogue:string; sound:string; prompt:string; character_ids:string[]; scene_id:string; continuity:string };
 export type Shot = { id:string; start_second:number; end_second:number; prompt:string; beat_seconds:number[]; continuity:string };
-export type Document = { story:Story|null; beats:Beat[]; shots:Shot[] };
+export type PromptPolish = { image_prompt:string; video_prompt:string; mode:'fixture'|'openai-compatible'; model:string|null; source_fingerprint:string };
+export type Document = { story:Story|null; beats:Beat[]; shots:Shot[]; prompt_polishes?:Record<string,PromptPolish> };
 export type Project = { id:string; title:string; brief:Brief; current_revision:number; document:Document; created_at:string; updated_at:string };
-export type Proposal = { id:string; project_id:string; base_revision:number; kind:string; status:string; document:Document; diff:unknown; issues:unknown[]; created_at:string };
+export type Proposal = { id:string; project_id:string; base_revision:number; kind:string; status:string; document:Document; diff:{polished_shot_id?:string}; issues:unknown[]; created_at:string };
 export type Run = { id:string; project_id:string; kind:string; status:string; base_revision:number; steps:unknown[]; proposal_id:string|null; result:unknown; error:unknown; usage:{input_tokens:number|null;output_tokens:number|null;cost:number|null;cost_status:string}; mode:string; created_at:string };
 export type Conversation = {id:string;project_id:string;title:string;created_at:string;updated_at?:string;context_policy?:'isolated'|'project_memory';message_count?:number;last_message_at?:string|null;active_run_count?:number};
 export type Reference = {type:'beat'|'shot'|'revision'|'message';id:string};
@@ -25,4 +26,4 @@ export const terminal = (s:string) => ['succeeded','failed','cancelled','interru
 export const timecode = (second:number) => `${Math.floor(second/60).toString().padStart(2,'0')}:${(second%60).toString().padStart(2,'0')}`;
 export const statusLabel:Record<string,string> = {queued:'等待执行',running:'正在执行',validating:'正在检查',succeeded:'已完成',failed:'失败',cancelled:'已取消',interrupted:'已中断',pending:'待应用',applied:'已应用',dismissed:'已放弃',candidate:'待确认',confirmed:'已确认',inactive:'已停用',active:'有效',revoked:'已撤销',expired:'已过期',exhausted:'已用完'};
 export const memoryTypeLabel:Record<MemoryType,string> = {core:'核心事实',preference:'创作偏好',episode:'创作事件',negative:'回避项'};
-export const kindLabel:Record<string,string> = {expand:'故事扩写',timeline:'分镜与逐秒剧本',rewrite:'局部重写',check:'内容检查',chat:'项目对话',memory_extract:'记忆提炼',memory_evolve:'记忆冲突分析'};
+export const kindLabel:Record<string,string> = {expand:'故事扩写',timeline:'分镜与逐秒剧本',rewrite:'局部重写',prompt_polish:'分镜 Prompt 润色',check:'内容检查',chat:'项目对话',memory_extract:'记忆提炼',memory_evolve:'记忆冲突分析'};

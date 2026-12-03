@@ -19,3 +19,13 @@
 @media(max-width:1100px){.video-create-layout{grid-template-columns:1fr}.inspiration-library{grid-template-columns:1fr 1fr}.inspiration-feature{grid-column:1/-1}.inspiration-cards{grid-template-columns:repeat(4,minmax(0,1fr));max-height:300px}}
 @media(max-width:760px){.inspiration-library{grid-template-columns:1fr}.inspiration-feature{grid-column:auto}.inspiration-cards{grid-template-columns:1fr 1fr}.inspiration-feature,.story-rhythm,.inspiration-resources{padding:20px}.duration-presets button{flex:1 0 26%}.duration-slider{flex-wrap:wrap}.duration-slider input{order:3;flex-basis:100%}.duration-slider>span:last-child{margin-left:auto}}
 @media(forced-colors:active){.inspiration-feature{background:Canvas}.rhythm-bar span{background:Highlight}}
+
+.shot-polish-action{display:flex;align-items:baseline;flex-wrap:wrap;gap:10px 14px;margin-top:16px}
+.shot-polish-action p{margin:0}
+.polished-prompts{display:grid;gap:14px;min-width:0}
+.polished-prompts>.tag{justify-self:start}
+.polished-prompts>section{min-width:0;border:1px solid var(--edge);border-radius:10px;background:var(--bg);padding:14px}
+.polished-prompts .section-heading{margin-bottom:8px}
+.polished-prompts h3{font-size:.86rem}
+.polished-prompts .prompt-text{margin:0}
+.polished-prompts button{font-size:.76rem}

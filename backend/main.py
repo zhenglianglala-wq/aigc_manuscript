@@ -17,6 +17,7 @@ from backend.schemas import *
 from context.assembly import assemble, assemble_conversation_history
 from memory.lifecycle import invalidate,check_memory_limit,memory_bucket,type_of,confirmed_conflicts,create_evolution_proposals,evolution_compatible,invalidate_pending_policy_contexts
 from tools.compiler import compile_document,check_document,PROFILES
+from tools.prompt_polish import polish_source
 from workflows.runner import execute
 from memory.resolution import validate_memory_policy
 from memory.source_repair import reconcile_message_changes
@@ -135,12 +136,19 @@ def create_app(data_dir=None):
         store.match_version(p,req['base_revision'])
         if req['kind']=='timeline' and not (p['document'].get('story') or {}).get('confirmed'):raise DomainError('STORY_CONFIRM_REQUIRED','先应用并确认故事',409)
         if req['kind']=='rewrite':range_check(p,req)
+        revision_only = req['kind'] == 'prompt_polish'
+        if revision_only:
+            if not (p['document'].get('story') or {}).get('confirmed') or not p['document']['shots']:
+                raise DomainError('TIMELINE_REQUIRED','先确认故事并应用时间轴，再润色分镜',409)
+            polish_source(p['document'], p['brief'], req['shot_id'])
+            if not check_document(p['document'], p['brief'], True)['valid']:
+                raise DomainError('PROMPT_SOURCE_INVALID','请先修复剧本检查中的错误，再润色分镜',409)
         if req['kind']=='memory_evolve' and not any(m['status']=='confirmed' and (m['scope']=='user' or m['project_id']==p['id']) for m in store.list('memory')):raise DomainError('MEMORY_EVOLVE_EMPTY','没有可分析的记忆，请先确认至少一条记忆',409)
         config=settings();preflight(p,req,config)
         focus=(p['brief'].get('description','')+' '+(req.get('instruction') or req.get('content') or '')).strip()
         assert_retrieval_current(store, p['id'], episode_metadata)
         content_instruction = req.get('instruction', '') if req['kind'] in ('expand', 'timeline', 'rewrite') else ''
-        ctx=assemble(store,p,conversation_id,req.get('references'),focus=focus,episode_selection=episode_selection,episode_metadata=episode_metadata,instruction=content_instruction)
+        ctx=assemble(store,p,conversation_id,req.get('references'),focus=focus,episode_selection=episode_selection,episode_metadata=episode_metadata,instruction=content_instruction,revision_only=revision_only)
         run={'id':uid(),'project_id':p['id'],'kind':req['kind'],'status':'queued','base_revision':req['base_revision'],'steps':[],'proposal_id':None,'result':None,'error':None,'usage':{'input_tokens':0 if config['mode']=='fixture' else None,'output_tokens':0 if config['mode']=='fixture' else None,'cost':0 if config['mode']=='fixture' else None,'cost_status':'fixture' if config['mode']=='fixture' else 'unknown'},'mode':config['mode'],'created_at':now(),'updated_at':now(),'request':req,'idempotency_key':runkey,'conversation_id':conversation_id,'context_id':ctx['id']}
         store.put('context',ctx);store.put('run',run)
         return run,config
@@ -201,7 +209,9 @@ def create_app(data_dir=None):
             doc['story'].update(changes);doc['story']['confirmed']=False
             try:doc['story']=Story.model_validate(doc['story']).model_dump()
             except ValidationError:raise DomainError('INVALID_INPUT','故事字段校验失败',422)
-            if changes:doc['beats']=[];doc['shots']=[]
+            if changes:
+                doc['beats']=[];doc['shots']=[]
+                doc.pop('prompt_polishes', None)
             return store.write_revision(p,doc,'manual_story')
     @app.post('/api/projects/{project_id}/story/confirm')
     def story_confirm(project_id:str,body:BaseRevision):
@@ -225,12 +235,12 @@ def create_app(data_dir=None):
     @app.post('/api/projects/{project_id}/runs',status_code=202)
     async def run_create(project_id:str,body:RunRequest):
         p=store.project(project_id)
-        request = body.model_dump()
+        request = body.model_dump(exclude={'shot_id'} if body.shot_id is None else None)
         existing = store.find_project_run(project_id, body.idempotency_key)
         if not existing:
             store.match_version(p, body.base_revision)
             preflight(p, request, settings())
-        episodes,metadata=(None,None) if existing else await prepare_retrieval(store,project_id,p['brief'].get('description','')+' '+body.instruction)
+        episodes,metadata=(None,None) if existing or body.kind == 'prompt_polish' else await prepare_retrieval(store,project_id,p['brief'].get('description','')+' '+body.instruction)
         with store.tx():run,config=launch(store.project(project_id),request,episode_selection=episodes,episode_metadata=metadata)
         dispatch(run,config);return run
     @app.get('/api/projects/{project_id}/runs')
@@ -270,16 +280,30 @@ def create_app(data_dir=None):
         if not check['valid']:raise DomainError('EXPORT_BLOCKED','请修复结构或硬约束问题后导出',409)
         headers={'Content-Disposition':f'attachment; filename="script-{project_id}.{"md" if format=="markdown" else format}"'}
         if format=='json':return Response(dumps({'project':p,'checks':check,'notice':'时间要求需外部生成后验证；fixture为离线示例'}),media_type='application/json',headers=headers)
+        polished = p['document'].get('prompt_polishes', {})
         if format=='markdown':
             text=f"# {p['title']}\n\n{p['document']['story']['synopsis']}\n\n版本：{p['current_revision']} · 模式：{p['document'].get('generation_mode','manual')}\n\n"
-            for s in p['document']['shots']:text+=f"## {s['start_second']}–{s['end_second']} 秒\n\n{s['prompt']}\n\n"
+            for s in p['document']['shots']:
+                text+=f"## {s['start_second']}–{s['end_second']} 秒\n\n"
+                pair = polished.get(s['id'])
+                if pair:
+                    label = '离线示例' if pair['mode'] == 'fixture' else pair['model']
+                    text+=f"润色来源：{label}\n\n### 图片 Prompt\n\n{pair['image_prompt']}\n\n### 视频 Prompt\n\n{pair['video_prompt']}\n\n### 规则 Prompt\n\n"
+                text+=f"{s['prompt']}\n\n"
             text+='## 逐秒剧本\n\n'+ '\n'.join(f"- {b['start_second']}–{b['end_second']}：{b['visual']} | {b['action']} | {b['camera']} | {b['dialogue']} | {b['sound']}\n  Prompt：{b['prompt']}" for b in p['document']['beats'])
             return Response(text,media_type='text/markdown',headers=headers)
         if format=='csv':
-            output=io.StringIO();writer=csv.writer(output);writer.writerow(['start_second','end_second','visual','action','camera','dialogue','sound','prompt','shot_prompt'])
+            output=io.StringIO();writer=csv.writer(output)
+            columns = ['start_second','end_second','visual','action','camera','dialogue','sound','prompt','shot_prompt']
+            writer.writerow(columns + (['image_prompt','video_prompt','polish_mode'] if polished else []))
             def safe(v):return "'"+v if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@')) else v
             for b in p['document']['beats']:
-                shot=next(s for s in p['document']['shots'] if b['start_second'] in s['beat_seconds']);writer.writerow([safe(b[k]) for k in ('start_second','end_second','visual','action','camera','dialogue','sound','prompt')]+[safe(shot['prompt'])])
+                shot=next(s for s in p['document']['shots'] if b['start_second'] in s['beat_seconds'])
+                row = [safe(b[k]) for k in columns[:-1]] + [safe(shot['prompt'])]
+                if polished:
+                    pair = polished.get(shot['id'], {})
+                    row += [safe(pair.get(key, '')) for key in ('image_prompt','video_prompt','mode')]
+                writer.writerow(row)
             return Response('\ufeff'+output.getvalue(),media_type='text/csv',headers=headers)
         raise DomainError('INVALID_FORMAT','仅支持 json/markdown/csv',422)
     def conversation_summary(c):

@@ -1,6 +1,7 @@
 """Rule profiles compile the SAME beat facts; no vendor execution claims."""
 from copy import deepcopy
 from tools.prompt_quality import video_quality
+from tools.prompt_polish import prune_polished_prompts
 PROFILES={
  'generic_text_to_video':{'label':'通用文生视频','version':'1.0','verified':False,'source':'https://deepmind.google/models/veo/prompt-guide/'},
  'motion_first_image_to_video':{'label':'动作优先图生视频','version':'1.2','verified':False,'source':'https://help.runwayml.com/hc/en-us/articles/39789879462419-Gen-4-Video-Prompting-Guide'}
@@ -37,6 +38,7 @@ def compile_document(document,brief):
         shots.append({'id':f'shot-{start}','start_second':group[0]['start_second'],'end_second':group[-1]['end_second'],'prompt':prompt,'beat_seconds':[b['start_second'] for b in group],'continuity':continuity,'profile':profile,'profile_version':PROFILES[profile]['version'],'capability_verified':False})
     doc['shots']=shots;doc['prompt_profile']=profile;doc['prompt_profile_metadata']=PROFILES[profile]
     doc['negative_constraints']=brief['must_avoid'];doc['negative_constraints_exported_as_prompt']=False
+    prune_polished_prompts(doc,brief)
     return doc
 
 def check_document(doc,brief,require_timeline=False):
@@ -53,6 +55,7 @@ def check_document(doc,brief,require_timeline=False):
             if any(c not in chars for c in b['character_ids']) or b['scene_id'] not in scenes:add('INVALID_REFERENCE','人物或场景引用无效',i)
         expected=compile_document(doc,brief)
         if expected.get('shots')!=doc.get('shots') or any(a['prompt']!=b['prompt'] for a,b in zip(expected['beats'],beats)):add('PROMPT_STALE','逐秒与分镜 Prompt 不一致')
+        if expected.get('prompt_polishes', {}) != doc.get('prompt_polishes', {}):add('PROMPT_POLISH_STALE','润色 Prompt 与当前分镜来源不一致')
     text=(story or {}).get('synopsis','')+' '.join(b['visual']+' '+b['action']+' '+b['dialogue'] for b in beats)
     rendered=text+' '.join(b.get(k,'') for b in beats for k in ('camera','sound','prompt','continuity'))+' '.join(x['description'] for x in (story or {}).get('characters',[])+(story or {}).get('scenes',[]))+' '.join(s['prompt'] for s in doc.get('shots',[]))
     for x in brief['must_include']:

@@ -10,9 +10,11 @@ Document story: `{title,synopsis,assumptions:[],characters:[{id,name,description
 GET revisions returns array `{version,parent_version,source,document,created_at}`. POST `/revisions/{version}/restore`: `{base_revision:N}` returns Project.
 
 ## Tasks and candidates
-POST `/api/projects/{id}/runs`: `{kind:"expand"|"timeline"|"rewrite"|"check",base_revision:N,idempotency_key:"unique",instruction:"optional",start_second:0,end_second:5,locked_fields:[],approval_id:null}`. Returns Run `{id,project_id,kind,status,base_revision,steps:[],proposal_id:null,result:null,error:null,usage:{input_tokens:null,output_tokens:null,cost:null,cost_status:"unknown"},mode:"fixture",created_at}`. Poll GET `/api/runs/{id}` until terminal succeeded/failed/cancelled/interrupted. Cancel POST `/cancel`.
+POST `/api/projects/{id}/runs`: `{kind:"expand"|"timeline"|"rewrite"|"check"|"prompt_polish",base_revision:N,idempotency_key:"unique",instruction:"optional",start_second:0,end_second:5,locked_fields:[],approval_id:null}`. Returns Run `{id,project_id,kind,status,base_revision,steps:[],proposal_id:null,result:null,error:null,usage:{input_tokens:null,output_tokens:null,cost:null,cost_status:"unknown"},mode:"fixture",created_at}`. Poll GET `/api/runs/{id}` until terminal succeeded/failed/cancelled/interrupted. Cancel POST `/cancel`.
 Expansion/timeline/rewrite produce candidate, never silently apply. GET `/projects/{id}/proposals` array: `{id,project_id,base_revision,kind,status:"pending",document,diff,issues,created_at}`. POST `/api/proposals/{id}/apply` `{base_revision:N}` returns Project; reject stale base with 409. POST `/dismiss` empty object returns Proposal.
 GET `/projects/{id}/checks`: `{issues:[],valid:true}`. GET exports `?format=json|markdown|csv` attachment, rejects incomplete timeline. Check run succeeds with result checks; no proposal.
+
+分镜润色任务须提交 `shot_id`。任务使用已应用版本中该分镜的逐秒六字段、关联故事设定和项目约束，返回一组图片首帧 Prompt 与完整视频 Prompt。真实调用使用项目文字模型批准。先在候选中预览，应用后写入 `document.prompt_polishes[shot_id]`，存储 `image_prompt`、`video_prompt`、`mode`、`model` 和 `source_fingerprint`。改动该分镜的输入会使旧润色结果退出当前版本。Markdown、JSON 和 CSV 可导出当前已应用的润色结果，含润色结果的 CSV 增加 `image_prompt`、`video_prompt` 和 `polish_mode` 列。
 
 ## Conversation and memory
 GET/POST `/projects/{id}/conversations`; POST `{title:"讨论"}`. Returns `{id,project_id,title,created_at}`. GET `/conversations/{id}/messages` array `{id,conversation_id,project_id,role,content,references:[],created_at,run_id}`.

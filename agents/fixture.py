@@ -50,6 +50,21 @@ def rewrite(brief,document,start,end,instruction,locked):
 def chat(content,brief):
     return f'【离线示例回复】已记录你的想法：“{content}”。当前项目主题为“{brief["description"][:80]}”。可以先明确角色目标，再调整转折和结尾；如需改剧本，请选择“生成修改候选”，应用前不会改变正式版本。'
 
+def polish_prompts(source):
+    """Exercise the two-output workflow in offline mode."""
+    first = source['beats'][0]
+    visual = first['visual'].rstrip('。')
+    brief = source['brief']
+    shot = source['shot']
+    image = f"{brief.get('aspect_ratio', '16:9')}，{brief.get('style', '电影感')}。开场定格在{visual}。"
+    lines = []
+    for beat in source['beats']:
+        start = beat['start_second'] - shot['start_second']
+        end = beat['end_second'] - shot['start_second']
+        fields = [beat[key].rstrip('。') for key in ('visual','action','camera','dialogue','sound','continuity') if beat[key]]
+        lines.append(f"{start}–{end} 秒：" + '。'.join(fields) + '。')
+    return {'image_prompt': image, 'video_prompt': image.replace('开场定格在', '开场呈现', 1) + '\n' + '\n'.join(lines)}
+
 def extract(scan):
     """Deterministic extraction sample: short user messages become preference
     candidates verbatim-derived from the source. Fixture only, not inference."""

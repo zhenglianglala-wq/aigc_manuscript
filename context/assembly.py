@@ -50,8 +50,8 @@ def assemble_conversation_history(store, project_id, conversation_id):
     return recent, render_summary(store, conversation_id, older)
 
 
-def assemble(store,project,conversation_id=None,references=None,focus='',episode_selection=None,episode_metadata=None,*,instruction=''):
-    policy='project_memory'  # Project-only workflows retain explicit project context.
+def assemble(store,project,conversation_id=None,references=None,focus='',episode_selection=None,episode_metadata=None,*,instruction='',revision_only=False):
+    policy='isolated' if revision_only else 'project_memory'
     if conversation_id:
         c=store.get('conversation',conversation_id)
         if c['project_id']!=project['id']:raise DomainError('INVALID_REFERENCE','会话不属于当前项目',422)
@@ -67,5 +67,5 @@ def assemble(store,project,conversation_id=None,references=None,focus='',episode
         selected=[];previous_ids=[]
         resolution={'budget':6000,'selected_characters':0,'required_characters':0,'overridden_memory_ids':[],
                     'episode_retrieval':{'status':'isolated'}}
-    style_snapshot=build_style_snapshot(store,'video',project['id'])
+    style_snapshot=[] if revision_only else build_style_snapshot(store,'video',project['id'])
     return {'memory_resolution':resolution,'overridden_memory_ids':resolution['overridden_memory_ids'],'style_reference_ids':[r['id'] for r in style_snapshot],'style_references_snapshot':style_snapshot,'id':uid(),'project_id':project['id'],'revision':project['current_revision'],'message_ids':[m['id'] for m in recent]+summary['source_message_ids'],'memory_ids':[m['id'] for m in selected],'previous_memory_ids':previous_ids,'reference_ids':references or [],'summary':summary,'messages':recent,'memories':selected,'valid':True,'created_at':now(),'conversation_id':conversation_id,'context_policy':policy,'preferences_snapshot':read_preferences(store),'budget_method':'characters','character_limit':20400}
